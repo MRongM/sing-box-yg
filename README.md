@@ -1,3 +1,38 @@
+# sing-box-yg 订阅修复版
+
+本仓库复刻自 [yonggekkk/sing-box-yg](https://github.com/yonggekkk/sing-box-yg)，保留上游作者信息及 GPL-3.0 许可。
+
+修复自定义 VMess 地址、域名或 Argo 地址文件为空时覆盖默认值的问题。这类配置可能导出空的 `server` 或 `ws-opts.headers.Host`，造成 Mihomo 拒绝加载。空文件、仅换行和仅空白的内容现在会沿用默认值；未配置域名时使用节点地址作为 WebSocket Host。非空自定义配置保持有效。
+
+脚本的安装、版本检查与更新从本复刻仓库下载，避免更新重新引入上游的空配置问题。上游默认端口、DNS 和路由配置保持原样，修复不携带任何服务器上的节点凭证或订阅路径。
+
+安装修复版：
+
+```bash
+bash <(wget -qO- https://raw.githubusercontent.com/MRongM/sing-box-yg/main/sb.sh)
+```
+
+已有安装可以替换脚本后，在 `sb` 菜单选择 `9` 刷新配置。脚本路径是 `/usr/bin/sb`，Mihomo 配置路径是 `/etc/s-box/clmi.yaml`。
+
+本修复面向 Mihomo。回归测试覆盖空覆盖值、显式自定义值、缺少域名、TLS 模式、四种 Argo 状态及旧版内核导出分支；测试只在临时目录执行导出函数。
+
+运行测试需要 Bash、jq、Python 3 和 PyYAML：
+
+```bash
+bash -n sb.sh
+python3 tests/test_sb_export.py sb.sh
+```
+
+如需同时验证实际导出文件能被 Mihomo 加载：
+
+```bash
+python3 tests/test_sb_export.py sb.sh --mihomo /path/to/mihomo --mihomo-data-dir /path/to/mihomo-data
+```
+
+---
+
+以下保留上游项目说明；其中本项目安装命令已指向本复刻仓库。
+
 ### 一、Sing-box-yg精装桶一键五协议共存脚本（VPS专用）
 ### 二、Serv00/Hostuno-sb-yg多平台一键三协议共存脚本（Serv00/Hostuno专用）
 
@@ -44,11 +79,11 @@
 ### VPS专用一键脚本如下：快捷方式：```sb```
 
 ```
-bash <(wget -qO- https://raw.githubusercontent.com/yonggekkk/sing-box-yg/main/sb.sh)
+bash <(wget -qO- https://raw.githubusercontent.com/MRongM/sing-box-yg/main/sb.sh)
 ```
 或者
 ```
-bash <(curl -Ls https://raw.githubusercontent.com/yonggekkk/sing-box-yg/main/sb.sh)
+bash <(curl -Ls https://raw.githubusercontent.com/MRongM/sing-box-yg/main/sb.sh)
 ```
 
 一键快捷命令现实本地IP订阅：```printf '3\n8\n1\n订阅密码' | sb```
@@ -97,7 +132,7 @@ bash <(curl -Ls https://raw.githubusercontent.com/yonggekkk/sing-box-yg/main/sb.
 * Argo高度自定义：可以重置临时隧道; 可以继续使用上回的固定隧道; 也可以更换固定隧道的域名或token
 
 ```
-bash <(curl -Ls https://raw.githubusercontent.com/yonggekkk/sing-box-yg/main/serv00.sh)
+bash <(curl -Ls https://raw.githubusercontent.com/MRongM/sing-box-yg/main/serv00.sh)
 ```
 
 #### Serv00/Hostuno-sb-yg脚本界面预览图，仅限方案一的SSH端安装脚本（注：仅供围观）
