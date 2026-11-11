@@ -1,4 +1,8 @@
 #!/bin/bash
+sbyg_auto=0
+if [[ ${1:-} == "--auto" ]]; then
+sbyg_auto=1
+fi
 export LANG=en_US.UTF-8
 red='\033[0;31m'
 green='\033[0;32m'
@@ -12,7 +16,16 @@ yellow(){ echo -e "\033[33m\033[01m$1\033[0m";}
 blue(){ echo -e "\033[36m\033[01m$1\033[0m";}
 white(){ echo -e "\033[37m\033[01m$1\033[0m";}
 readp(){ read -p "$(yellow "$1")" $2;}
-[[ $EUID -ne 0 ]] && yellow "请以root模式运行脚本" && exit
+[[ $EUID -ne 0 ]] && yellow "请以root模式运行脚本" && exit 1
+if [[ $sbyg_auto == 1 ]] && [[ -e /etc/s-box || -e /root/websbox || -e /usr/bin/sb || -e /etc/systemd/system/sing-box.service || -e /etc/init.d/sing-box ]]; then
+red "检测到已有 Sing-box 配置或服务，一键部署不会覆盖现有安装"
+exit 1
+fi
+if [[ $sbyg_auto == 1 ]]; then
+umask 077
+export DEBIAN_FRONTEND=noninteractive
+cd /root || exit 1
+fi
 stty erase $'\b' 2>/dev/null || stty erase '^H' 2>/dev/null
 #[[ -e /etc/hosts ]] && grep -qE '^ *172.65.251.78 gitlab.com' /etc/hosts || echo -e '\n172.65.251.78 gitlab.com' >> /etc/hosts
 if [[ -f /etc/redhat-release ]]; then
@@ -91,8 +104,10 @@ yum install -y cronie iptables-services
 elif [ -x "$(command -v dnf)" ]; then
 dnf install -y cronie iptables-services
 fi
+if [[ $sbyg_auto != 1 ]]; then
 systemctl enable iptables >/dev/null 2>&1
 systemctl start iptables >/dev/null 2>&1
+fi
 fi
 if [[ -z $vi ]]; then
 apt install iputils-ping iproute2 systemctl -y
@@ -198,6 +213,9 @@ green "执行开放端口，关闭防火墙完毕"
 }
 
 openyn(){
+if [[ $sbyg_auto == 1 ]]; then
+return 0
+fi
 red "~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~"
 readp "是否开放端口，关闭防火墙？\n1、是，执行 (回车默认)\n2、否，跳过！自行处理\n请选择【1-2】：" action
 if [[ -z $action ]] || [[ "$action" = "1" ]]; then
@@ -214,17 +232,17 @@ red "~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 green "使用哪个内核版本？"
 yellow "1：使用目前最新正式版内核 (回车默认)"
 yellow "2：使用之前1.10.7正式版内核 (支持geosite分流、IP优选级切换，无Anytls协议)"
-readp "请选择【1-2】：" menu
+if [[ $sbyg_auto == 1 ]]; then menu=1; else readp "请选择【1-2】：" menu; fi
 if [ -z "$menu" ] || [ "$menu" = "1" ] ; then
 sbcore=$(curl -Ls https://github.com/SagerNet/sing-box/releases/latest | grep -oP 'tag/v\K[0-9.]+' | head -n 1)
 else
 sbcore='1.10.7'
 fi
 sbname="sing-box-$sbcore-linux-$cpu"
-curl -L -o /etc/s-box/sing-box.tar.gz  -# --retry 2 https://github.com/SagerNet/sing-box/releases/download/v$sbcore/$sbname.tar.gz
+curl -fL -o /etc/s-box/sing-box.tar.gz -# --retry 2 https://github.com/SagerNet/sing-box/releases/download/v$sbcore/$sbname.tar.gz || return 1
 if [[ -f '/etc/s-box/sing-box.tar.gz' ]]; then
-tar xzf /etc/s-box/sing-box.tar.gz -C /etc/s-box
-mv /etc/s-box/$sbname/sing-box /etc/s-box
+tar xzf /etc/s-box/sing-box.tar.gz -C /etc/s-box || return 1
+mv /etc/s-box/$sbname/sing-box /etc/s-box || return 1
 rm -rf /etc/s-box/{sing-box.tar.gz,$sbname}
 if [[ -f '/etc/s-box/sing-box' ]]; then
 chown root:root /etc/s-box/sing-box
@@ -232,10 +250,10 @@ chmod +x /etc/s-box/sing-box
 blue "成功安装 Sing-box 内核版本：$(/etc/s-box/sing-box version | awk '/version/{print $NF}')"
 sbnh=$(/etc/s-box/sing-box version 2>/dev/null | awk '/version/{print $NF}' 2>/dev/null | cut -d '.' -f 1,2)
 else
-red "下载 Sing-box 内核不完整，安装失败，请再运行安装一次" && exit
+red "下载 Sing-box 内核不完整，安装失败，请再运行安装一次" && return 1
 fi
 else
-red "下载 Sing-box 内核失败，请再运行安装一次，并检测VPS的网络是否可以访问Github" && exit
+red "下载 Sing-box 内核失败，请再运行安装一次，并检测VPS的网络是否可以访问Github" && return 1
 fi
 }
 
@@ -290,7 +308,7 @@ yellow "经检测，之前已使用Acme-yg脚本申请过Acme域名IP证书：$(
 green "是否使用 $(cat /root/ygkkkca/ca.log) 域名IP证书？"
 yellow "1：否！使用自签的证书 (回车默认)"
 yellow "2：是！使用 $(cat /root/ygkkkca/ca.log) 域名IP证书"
-readp "请选择【1-2】：" menu
+if [[ $sbyg_auto == 1 ]]; then menu=1; else readp "请选择【1-2】：" menu; fi
 if [ -z "$menu" ] || [ "$menu" = "1" ] ; then
 zqzs
 else
@@ -300,7 +318,7 @@ else
 green "是否申请一个Acme域名IP证书？"
 yellow "1：否！继续使用自签的证书 (回车默认)"
 yellow "2：是！使用Acme-yg脚本申请Acme证书 (支持80端口域名IP证书模式与Dns API域名模式)"
-readp "请选择【1-2】：" menu
+if [[ $sbyg_auto == 1 ]]; then menu=1; else readp "请选择【1-2】：" menu; fi
 if [ -z "$menu" ] || [ "$menu" = "1" ] ; then
 zqzs
 else
@@ -362,13 +380,14 @@ red "~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 green "三、设置各个协议端口"
 yellow "1：自动生成每个协议的随机端口 (10000-65535范围内)，回车默认。请确保VPS后台已开放所有端口"
 yellow "2：自定义每个协议端口。请确保VPS后台已开放指定的端口"
-readp "请输入【1-2】：" port
+if [[ $sbyg_auto == 1 ]]; then port=1; else readp "请输入【1-2】：" port; fi
 if [ -z "$port" ] || [ "$port" = "1" ] ; then
 ports=()
 for i in {1..5}; do
 while true; do
 port=$(shuf -i 10000-65535 -n 1)
 if ! [[ " ${ports[@]} " =~ " $port " ]] && \
+{ [[ $sbyg_auto != 1 ]] || { (( port < 42000 || port > 42100 )) && (( port < 54000 || port > 54100 )); }; } && \
 [[ -z $(ss -tunlp | grep -w tcp | awk '{print $5}' | sed 's/.*://g' | grep -w "$port") ]] && \
 [[ -z $(ss -tunlp | grep -w udp | awk '{print $5}' | sed 's/.*://g' | grep -w "$port") ]]; then
 ports+=($port)
@@ -416,6 +435,7 @@ fi
 red "~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~"
 green "四、自动生成各个协议统一的uuid (密码)"
 uuid=$(/etc/s-box/sing-box generate uuid)
+[[ -n $uuid ]] || { red "UUID 生成失败"; return 1; }
 blue "已确认uuid (密码)：${uuid}"
 blue "已确认Vmess的path路径：${uuid}-vm"
 }
@@ -2365,7 +2385,7 @@ case $(uname -m) in
 aarch64) cpu=arm64;;
 x86_64) cpu=amd64;;
 esac
-curl -L -o /etc/s-box/cloudflared -# --retry 2 https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-$cpu
+curl -fL -o /etc/s-box/cloudflared -# --retry 2 https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-$cpu || return 1
 #curl -L -o /etc/s-box/cloudflared -# --retry 2 https://gitlab.com/rwkgyg/sing-box-yg/-/raw/main/$cpu
 chmod +x /etc/s-box/cloudflared
 fi
@@ -2458,15 +2478,15 @@ echo
 yellow "1：重置Argo临时隧道域名"
 yellow "2：停止Argo临时隧道"
 yellow "0：返回上层"
-readp "请选择【0-2】：" menu
+if [[ $sbyg_auto == 1 ]]; then menu=1; else readp "请选择【0-2】：" menu; fi
 if [ "$menu" = "1" ]; then
 green "请稍等……"
-cloudflaredargo
+cloudflaredargo || return 1
 ps -ef | grep "[l]ocalhost:$(sed 's://.*::g' /etc/s-box/sb.json | jq -r '.inbounds[1].listen_port')" | awk '{print $2}' | xargs kill 2>/dev/null
 nohup /etc/s-box/cloudflared tunnel --url http://localhost:$(sed 's://.*::g' /etc/s-box/sb.json | jq -r '.inbounds[1].listen_port') --edge-ip-version auto --no-autoupdate --protocol http2 > /etc/s-box/argo.log 2>&1 &
 sleep 20
-if [[ -n $(curl -sL https://$(cat /etc/s-box/argo.log 2>/dev/null | grep -a trycloudflare.com | awk 'NR==2{print}' | awk -F// '{print $2}' | awk '{print $1}')/ -I | awk 'NR==1 && /404|400|503/') ]]; then
 argo=$(cat /etc/s-box/argo.log 2>/dev/null | grep -a trycloudflare.com | awk 'NR==2{print}' | awk -F// '{print $2}' | awk '{print $1}')
+if [[ $argo =~ ^[a-zA-Z0-9-]+\.trycloudflare\.com$ ]] && [[ -n $(curl -sL --connect-timeout 5 --max-time 10 "https://$argo/" -I | awk 'NR==1 && /404|400|503/') ]]; then
 sbshare > /dev/null 2>&1
 blue "Argo临时隧道申请成功，域名验证有效：$argo" && sleep 2
 if command -v apk >/dev/null 2>&1; then
@@ -2483,11 +2503,12 @@ else
 crontab -l 2>/dev/null > /tmp/crontab.tmp
 sed -i '/url http/d' /tmp/crontab.tmp
 echo '@reboot sleep 10 && /bin/bash -c "nohup /etc/s-box/cloudflared tunnel --url http://localhost:$(sed 's://.*::g' /etc/s-box/sb.json | jq -r '.inbounds[1].listen_port') --edge-ip-version auto --no-autoupdate --protocol http2 > /etc/s-box/argo.log 2>&1 & sleep 10 && printf \"9\n1\n\" | bash /usr/bin/sb > /dev/null 2>&1"' >> /tmp/crontab.tmp
-crontab /tmp/crontab.tmp >/dev/null 2>&1
+crontab /tmp/crontab.tmp >/dev/null 2>&1 || { red "临时隧道开机启动配置失败"; return 1; }
 rm /tmp/crontab.tmp
 fi
 else
 yellow "Argo临时域名验证暂不可用，请稍后再试"
+return 1
 fi
 elif [ "$menu" = "2" ]; then
 ps -ef | grep "[l]ocalhost:$(sed 's://.*::g' /etc/s-box/sb.json | jq -r '.inbounds[1].listen_port')" | awk '{print $2}' | xargs kill 2>/dev/null
@@ -2509,34 +2530,64 @@ if [[ -f '/etc/systemd/system/sing-box.service' ]]; then
 red "已安装Sing-box服务，无法再次安装" && exit
 fi
 mkdir -p /etc/s-box
+if [[ $sbyg_auto == 1 ]]; then
+server_ip=$(curl -fsS4m10 https://icanhazip.com) || { red "无法获取公网 IPv4 地址"; return 1; }
+[[ $server_ip =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || { red "公网 IPv4 地址无效"; return 1; }
+ipv=prefer_ipv4
+endip=162.159.192.1
+else
 v6
+fi
 openyn
-inssb
-inscertificate
-insport
+inssb || return 1
+inscertificate || return 1
+insport || return 1
 sleep 2
 echo
 blue "Vless-reality相关key与id将自动生成……"
 key_pair=$(/etc/s-box/sing-box generate reality-keypair)
 private_key=$(echo "$key_pair" | awk '/PrivateKey/ {print $2}' | tr -d '"')
 public_key=$(echo "$key_pair" | awk '/PublicKey/ {print $2}' | tr -d '"')
+[[ -n $private_key && -n $public_key ]] || { red "Reality 密钥生成失败"; return 1; }
 echo "$public_key" > /etc/s-box/public.key
 short_id=$(/etc/s-box/sing-box generate rand --hex 4)
-wget -q -O /root/geoip.db https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.db
-wget -q -O /root/geosite.db https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geosite.db
+[[ -n $short_id ]] || { red "Reality short ID 生成失败"; return 1; }
+wget -q -O /root/geoip.db https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.db || return 1
+wget -q -O /root/geosite.db https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geosite.db || return 1
 red "~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~"
 green "五、自动生成warp-wireguard出站账户" && sleep 2
-warpwg
-inssbjsonser
-sbservice
+warpwg || return 1
+if [[ $sbyg_auto == 1 ]] && { [[ ! $pvk =~ ^[a-zA-Z0-9+/]{43}=$ ]] || [[ $v6 != *:* ]] || [[ ! $res =~ ^\[[0-9]+,[0-9]+,[0-9]+\]$ ]]; }; then
+red "WARP 账户生成失败，已停止一键部署，避免使用共享凭据"
+return 1
+fi
+inssbjsonser || return 1
+if [[ $sbyg_auto == 1 ]]; then
+/etc/s-box/sing-box check -c /etc/s-box/sb.json || { red "Sing-box 配置校验失败"; return 1; }
+fi
+sbservice || return 1
+if [[ $sbyg_auto == 1 ]]; then
+if command -v apk >/dev/null 2>&1; then
+rc-service sing-box status >/dev/null 2>&1 || { red "Sing-box 服务未运行"; return 1; }
+else
+systemctl is-active --quiet sing-box || { red "Sing-box 服务未运行"; return 1; }
+fi
+fi
 sbactive
 #curl -sL https://gitlab.com/rwkgyg/sing-box-yg/-/raw/main/version/version | awk -F "更新内容" '{print $1}' | head -n 1 > /etc/s-box/v
 curl -sL https://raw.githubusercontent.com/MRongM/sing-box-yg/main/version | awk -F "更新内容" '{print $1}' | head -n 1 > /etc/s-box/v
 red "~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~"
-lnsb && blue "Sing-box-yg脚本安装成功，脚本快捷方式：sb" && cronsb
+lnsb || { red "安装 sb 快捷命令失败"; return 1; }
+blue "Sing-box-yg脚本安装成功，脚本快捷方式：sb"
+if [[ $sbyg_auto != 1 ]]; then cronsb; fi
 echo
+if [[ $sbyg_auto == 1 ]]; then
+printf '%s\n' "$server_ip" > /etc/s-box/server_ip.log
+printf '%s\n' "$server_ip" > /etc/s-box/server_ipcl.log
+else
 wgcfgo
-sbshare
+fi
+sbshare || return 1
 red "~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~"
 blue "可选择9，刷新并显示所有协议配置及分享链接"
 red "~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~"
@@ -3082,24 +3133,71 @@ sb
 fi
 }
 
+ensure_busybox_httpd(){
+local busybox_cmd=busybox
+if command -v apk >/dev/null 2>&1; then
+busybox_cmd=busybox-extras
+fi
+if command -v "$busybox_cmd" >/dev/null 2>&1 && "$busybox_cmd" --list 2>/dev/null | grep -qx httpd; then
+return 0
+fi
+yellow "未检测到 BusyBox httpd，正在安装本地订阅服务依赖……"
+if command -v apk >/dev/null 2>&1; then
+apk add busybox-extras || { red "安装 BusyBox httpd 失败"; return 1; }
+elif command -v apt-get >/dev/null 2>&1; then
+apt-get update && apt-get install -y busybox || { red "安装 BusyBox httpd 失败"; return 1; }
+elif command -v dnf >/dev/null 2>&1; then
+dnf install -y busybox || { red "安装 BusyBox httpd 失败"; return 1; }
+elif command -v yum >/dev/null 2>&1; then
+yum install -y busybox || { red "安装 BusyBox httpd 失败"; return 1; }
+else
+red "未找到支持的包管理器，无法安装 BusyBox httpd"
+return 1
+fi
+if ! command -v "$busybox_cmd" >/dev/null 2>&1 || ! "$busybox_cmd" --list 2>/dev/null | grep -qx httpd; then
+red "BusyBox 已安装但 httpd 不可用，无法创建本地订阅"
+return 1
+fi
+}
+
 ipsub(){
 subtokenipsub(){
 echo
+if [[ $sbyg_auto == 1 ]]; then
+menu=$(openssl rand -hex 24) || return 1
+else
 readp "输入订阅链接路径密码（回车表示使用当前UUID）：" menu
+fi
 if [ -z "$menu" ]; then
 subtoken="$(sed 's://.*::g' /etc/s-box/sb.json | jq -r '.inbounds[0].users[0].uuid')"
 else
 subtoken="$menu"
 fi
-rm -rf /root/websbox/"$(cat /etc/s-box/subtoken.log 2>/dev/null)"
+old_subtoken=$(cat /etc/s-box/subtoken.log 2>/dev/null)
+if [[ -n $old_subtoken && $old_subtoken != */* && $old_subtoken != . && $old_subtoken != .. ]]; then
+rm -rf /root/websbox/"$old_subtoken"
+fi
 echo $subtoken > /etc/s-box/subtoken.log
 green "订阅链接路径密码：$(cat /etc/s-box/subtoken.log 2>/dev/null)"
 }
 subportipsub(){
 echo
+if [[ $sbyg_auto == 1 ]]; then
+menu=
+else
 readp "输入未被占用且可用的订阅链接端口（回车表示随机端口）：" menu
+fi
 if [ -z "$menu" ]; then
+if [[ $sbyg_auto == 1 ]]; then
+while :; do
 subport=$(shuf -i 10000-65535 -n 1)
+[[ $subport -ge 42000 && $subport -le 42100 ]] && continue
+[[ $subport -ge 54000 && $subport -le 54100 ]] && continue
+if ! ss -lnt | awk '{print $4}' | grep -qE "(^|:)$subport$"; then break; fi
+done
+else
+subport=$(shuf -i 10000-65535 -n 1)
+fi
 else
 subport="$menu"
 fi
@@ -3112,9 +3210,12 @@ yellow "2：更换订阅链接路径密码"
 yellow "3：更换订阅链接端口"
 yellow "4：卸载本地IP订阅链接"
 yellow "0：返回上层"
-readp "请选择【0-4】：" menu
+if [[ $sbyg_auto == 1 ]]; then menu=1; else readp "请选择【0-4】：" menu; fi
+if [[ "$menu" =~ ^[123]$ ]] && ! ensure_busybox_httpd; then
+return 1
+fi
 if [ "$menu" = "1" ]; then
-subtokenipsub && subportipsub
+subtokenipsub && subportipsub || return 1
 elif [ "$menu" = "2" ];then
 subtokenipsub
 elif [ "$menu" = "3" ];then
@@ -3143,7 +3244,12 @@ busybox-extras httpd -f -p "$(cat /etc/s-box/subport.log 2>/dev/null)" -h /root/
 else
 busybox httpd -f -p "$(cat /etc/s-box/subport.log 2>/dev/null)" -h /root/websbox > /dev/null 2>&1 &
 fi
+sub_httpd_pid=$!
 sleep 5
+if ! kill -0 "$sub_httpd_pid" 2>/dev/null; then
+red "本地订阅服务启动失败，请检查订阅端口是否被占用"
+return 1
+fi
 if command -v apk >/dev/null 2>&1; then
 cat > /etc/local.d/alpinesub.start <<'EOF'
 #!/bin/bash
@@ -3156,11 +3262,13 @@ else
 crontab -l 2>/dev/null > /tmp/crontab.tmp
 sed -i '/websbox/d' /tmp/crontab.tmp
 echo '@reboot sleep 10 && /bin/bash -c "busybox httpd -f -p $(cat /etc/s-box/subport.log 2>/dev/null) -h /root/websbox > /dev/null 2>&1 &"' >> /tmp/crontab.tmp
-crontab /tmp/crontab.tmp >/dev/null 2>&1
+crontab /tmp/crontab.tmp >/dev/null 2>&1 || { red "订阅服务开机启动配置失败"; return 1; }
 rm /tmp/crontab.tmp
 fi
 sbshare > /dev/null 2>&1
-sleep 1 && green "本地IP订阅链接已更新完成" && sleep 3 && sb
+sleep 1 && green "本地IP订阅链接已更新完成"
+if [[ $sbyg_auto == 1 ]]; then return 0; fi
+sleep 3 && sb
 }
 
 vmesscfadd(){
@@ -3315,10 +3423,17 @@ echo
 warpwg(){
 warpcode(){
 reg(){
+if [[ $sbyg_auto == 1 ]]; then
+keypair=$(/etc/s-box/sing-box generate wg-keypair) || return 1
+private_key=$(echo "$keypair" | awk '/^PrivateKey:/ {print $2}')
+public_key=$(echo "$keypair" | awk '/^PublicKey:/ {print $2}')
+else
 keypair=$(openssl genpkey -algorithm X25519 | openssl pkey -text -noout)
 private_key=$(echo "$keypair" | awk '/priv:/{flag=1; next} /pub:/{flag=0} flag' | tr -d '[:space:]' | xxd -r -p | base64)
 public_key=$(echo "$keypair" | awk '/pub:/{flag=1} flag' | tr -d '[:space:]' | xxd -r -p | base64)
-response=$(curl -sL --tlsv1.3 --connect-timeout 3 --max-time 5 \
+fi
+[[ -n $private_key && -n $public_key ]] || return 1
+response=$(curl -sL --connect-timeout 3 --max-time 5 \
 -X POST 'https://api.cloudflareclient.com/v0a2158/reg' \
 -H 'CF-Client-Version: a-7.21-0721' \
 -H 'Content-Type: application/json' \
@@ -3350,6 +3465,10 @@ result
 }
 output=$(warpcode)
 if ! echo "$output" 2>/dev/null | grep -w "private_key" > /dev/null; then
+if [[ $sbyg_auto == 1 ]]; then
+red "WARP 账户生成失败，无法继续一键部署"
+return 1
+fi
 v6=2606:4700:110:860e:738f:b37:f15:d38d
 pvk=g9I2sgUH6OCbIBTehkEfVEnuvInHYZvPOFhWchMLSc4=
 res=[33,217,129]
@@ -3815,9 +3934,9 @@ rm /tmp/crontab.tmp
 }
 
 lnsb(){
-rm -rf /usr/bin/sb
-curl -L -o /usr/bin/sb -# --retry 2 --insecure https://raw.githubusercontent.com/MRongM/sing-box-yg/main/sb.sh
-chmod +x /usr/bin/sb
+local sb_tmp="/usr/bin/sb.tmp.$$"
+curl -fL -o "$sb_tmp" -# --retry 2 https://raw.githubusercontent.com/MRongM/sing-box-yg/main/sb.sh || return 1
+chmod +x "$sb_tmp" && mv -f "$sb_tmp" /usr/bin/sb
 }
 
 upsbyg(){
@@ -4290,6 +4409,132 @@ blue "推荐甬哥新品：ArgoSBX一键无交互小钢炮脚本"
 blue "ArgoSBX项目地址：https://github.com/yonggekkk/argosbx"
 echo
 }
+
+auto_clear_firewall(){
+green "清理现有防火墙过滤规则……"
+if command -v systemctl >/dev/null 2>&1 && { systemctl is-active --quiet firewalld || systemctl is-enabled --quiet firewalld; }; then
+systemctl disable --now firewalld || { red "无法关闭 firewalld"; return 1; }
+fi
+if command -v ufw >/dev/null 2>&1; then
+ufw --force disable || { red "无法关闭 ufw"; return 1; }
+fi
+local fw chain
+for fw in iptables ip6tables; do
+if ! command -v "$fw" >/dev/null 2>&1 || ! "$fw" -L -n >/dev/null 2>&1; then
+if [[ $fw == iptables ]]; then red "IPv4 防火墙不可用"; return 1; fi
+continue
+fi
+for chain in INPUT FORWARD OUTPUT; do
+"$fw" -P "$chain" ACCEPT || return 1
+done
+"$fw" -F || return 1
+"$fw" -X || return 1
+done
+}
+
+auto_configure_bbr(){
+green "配置 BBR 和 fq……"
+modprobe tcp_bbr >/dev/null 2>&1 || true
+sysctl -w net.core.default_qdisc=fq >/dev/null || { red "设置 fq 失败"; return 1; }
+sysctl -w net.ipv4.tcp_congestion_control=bbr >/dev/null || { red "当前内核不支持 BBR"; return 1; }
+[[ $(sysctl -n net.ipv4.tcp_congestion_control) == bbr ]] || { red "BBR 未生效"; return 1; }
+mkdir -p /etc/sysctl.d || return 1
+printf '%s\n' 'net.core.default_qdisc=fq' 'net.ipv4.tcp_congestion_control=bbr' > /etc/sysctl.d/99-sing-box-yg.conf || return 1
+}
+
+auto_forward_udp(){
+local hy_port tu_port fw range target restore=/etc/s-box/restore-udp-forward.sh
+hy_port=$(sed 's://.*::g' /etc/s-box/sb.json | jq -r '.inbounds[] | select(.type == "hysteria2") | .listen_port')
+tu_port=$(sed 's://.*::g' /etc/s-box/sb.json | jq -r '.inbounds[] | select(.type == "tuic") | .listen_port')
+[[ $hy_port =~ ^[0-9]+$ && $tu_port =~ ^[0-9]+$ ]] || { red "无法读取 UDP 协议端口"; return 1; }
+printf '%s\n' '#!/bin/sh' 'set -e' > "$restore" || return 1
+for fw in iptables ip6tables; do
+if ! command -v "$fw" >/dev/null 2>&1 || ! "$fw" -t nat -L -n >/dev/null 2>&1; then
+if [[ $fw == iptables ]]; then red "IPv4 NAT 不可用"; return 1; fi
+yellow "IPv6 NAT 不可用，跳过 IPv6 端口转发"
+continue
+fi
+for range in 42000:42100 54000:54100; do
+if [[ $range == 42000:42100 ]]; then target=$hy_port; else target=$tu_port; fi
+"$fw" -t nat -C PREROUTING -p udp --dport "$range" -j DNAT --to-destination ":$target" 2>/dev/null || \
+"$fw" -t nat -A PREROUTING -p udp --dport "$range" -j DNAT --to-destination ":$target" || return 1
+printf '%s\n' "$fw -t nat -C PREROUTING -p udp --dport $range -j DNAT --to-destination :$target 2>/dev/null || $fw -t nat -A PREROUTING -p udp --dport $range -j DNAT --to-destination :$target" >> "$restore" || return 1
+done
+done
+chmod 700 "$restore" || return 1
+if command -v apk >/dev/null 2>&1; then
+mkdir -p /etc/local.d || return 1
+printf '#!/bin/sh\n%s\n' "$restore" > /etc/local.d/sbyg-udp-forward.start || return 1
+chmod +x /etc/local.d/sbyg-udp-forward.start || return 1
+rc-update add local default >/dev/null 2>&1 || return 1
+else
+cat > /etc/systemd/system/sbyg-udp-forward.service <<EOF
+[Unit]
+Description=Restore sing-box UDP port forwarding
+After=network-pre.target iptables.service ip6tables.service
+Before=sing-box.service
+[Service]
+Type=oneshot
+ExecStart=$restore
+RemainAfterExit=yes
+[Install]
+WantedBy=multi-user.target
+EOF
+systemctl daemon-reload || return 1
+systemctl enable sbyg-udp-forward.service >/dev/null || return 1
+fi
+if command -v netfilter-persistent >/dev/null 2>&1; then
+netfilter-persistent save || return 1
+elif command -v systemctl >/dev/null 2>&1; then
+if systemctl is-enabled --quiet iptables; then service iptables save || return 1; fi
+if systemctl is-enabled --quiet ip6tables; then service ip6tables save || return 1; fi
+fi
+}
+
+auto_prepare_scheduler(){
+command -v crontab >/dev/null 2>&1 || { red "缺少 crontab，无法设置订阅和隧道开机启动"; return 1; }
+if command -v apk >/dev/null 2>&1; then
+rc-update add crond default >/dev/null 2>&1 || return 1
+rc-service crond status >/dev/null 2>&1 || rc-service crond start || return 1
+elif [[ $release == Centos ]]; then
+systemctl enable --now crond || return 1
+else
+systemctl enable --now cron || return 1
+fi
+}
+
+auto_show_subscriptions(){
+local subport subtoken subip file
+subport=$(cat /etc/s-box/subport.log) || return 1
+subtoken=$(cat /etc/s-box/subtoken.log) || return 1
+subip=$(cat /etc/s-box/server_ip.log) || return 1
+[[ -n $subport && -n $subtoken && -n $subip ]] || { red "订阅参数不完整"; return 1; }
+for file in clmi.yaml sbox.json jhsub.txt; do
+[[ -s /etc/s-box/$file ]] || { red "订阅文件 $file 为空或不存在"; return 1; }
+curl -fsS --max-time 10 -o /dev/null "http://127.0.0.1:$subport/$subtoken/$file" || { red "订阅文件 $file 本机访问失败"; return 1; }
+done
+jq -e . /etc/s-box/sbox.json >/dev/null || { red "Sing-box 订阅 JSON 无效"; return 1; }
+green "一键部署完成，本地 IP 订阅链接："
+echo "Mihomo: http://$subip:$subport/$subtoken/clmi.yaml"
+echo "Sing-box: http://$subip:$subport/$subtoken/sbox.json"
+echo "聚合节点: http://$subip:$subport/$subtoken/jhsub.txt"
+}
+
+one_click_deploy(){
+instsllsingbox || return 1
+auto_clear_firewall || return 1
+auto_configure_bbr || return 1
+auto_forward_udp || return 1
+auto_prepare_scheduler || return 1
+cfargo || return 1
+ipsub || return 1
+auto_show_subscriptions || return 1
+}
+
+if [[ $sbyg_auto == 1 ]]; then
+one_click_deploy
+exit $?
+fi
 
 clear
 white "~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~" 

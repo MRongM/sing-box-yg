@@ -12,6 +12,18 @@
 bash <(wget -qO- https://raw.githubusercontent.com/MRongM/sing-box-yg/main/sb.sh)
 ```
 
+全新 VPS 一键部署（使用 root 执行）：
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/MRongM/sing-box-yg/main/sb.sh) --auto
+```
+
+`--auto` 安装最新正式版 sing-box，自动生成独立的协议密钥、WARP 凭据和订阅令牌，配置 BBR/fq、Cloudflare 临时隧道和本地订阅。参照现有部署，UDP `42000:42100` 转发到 Hysteria2 主端口，`54000:54100` 转发到 Tuic 主端口；服务与转发规则配置为开机恢复。安装结束前会在本机检查三个订阅文件并显示链接。缺少 BusyBox httpd 时会通过系统包管理器自动安装，失败则停止并提示。
+
+**一键部署会关闭 firewalld/ufw、清空现有 IPv4/IPv6 防火墙过滤规则并将默认策略改为允许。** 请只用于允许这样操作的新 VPS；云服务商的安全组仍需自行开放协议、订阅和 UDP 跳跃端口。检测到已有 `/etc/s-box`、`/root/websbox`、`/usr/bin/sb` 或 sing-box 服务时会停止，避免覆盖已有安装。自动模式当前需要公网 IPv4、支持 BBR 的内核、可访问 GitHub/Cloudflare 的网络以及可用的 WARP 注册服务；失败后可能留下已安装的部分文件或规则，需要检查后再处理。
+
+订阅链接包含访问令牌，且本地 IP 订阅使用 HTTP，应仅提供给信任的客户端。Cloudflare 临时隧道的域名可能在重启后改变，不适合作为永久域名。
+
 已有安装可以替换脚本后，在 `sb` 菜单选择 `9` 刷新配置。脚本路径是 `/usr/bin/sb`，Mihomo 配置路径是 `/etc/s-box/clmi.yaml`。
 
 本修复面向 Mihomo。回归测试覆盖空覆盖值、显式自定义值、缺少域名、TLS 模式、四种 Argo 状态及旧版内核导出分支；测试只在临时目录执行导出函数。
@@ -21,6 +33,8 @@ bash <(wget -qO- https://raw.githubusercontent.com/MRongM/sing-box-yg/main/sb.sh
 ```bash
 bash -n sb.sh
 python3 tests/test_sb_export.py sb.sh
+python3 -m unittest discover -s tests -p 'test_busybox.py' -v
+python3 -m unittest discover -s tests -p 'test_auto_deploy.py' -v
 ```
 
 如需同时验证实际导出文件能被 Mihomo 加载：
