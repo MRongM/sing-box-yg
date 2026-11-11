@@ -18,9 +18,23 @@ bash <(wget -qO- https://raw.githubusercontent.com/MRongM/sing-box-yg/main/sb.sh
 bash <(curl -fsSL https://raw.githubusercontent.com/MRongM/sing-box-yg/main/sb.sh) --auto
 ```
 
-`--auto` 安装最新正式版 sing-box，自动生成独立的协议密钥、WARP 凭据和订阅令牌，配置 BBR/fq、Cloudflare 临时隧道和本地订阅。参照现有部署，UDP `42000:42100` 转发到 Hysteria2 主端口，`54000:54100` 转发到 Tuic 主端口；服务与转发规则配置为开机恢复。安装结束前会在本机检查三个订阅文件并显示链接。缺少 BusyBox httpd 时会通过系统包管理器自动安装，失败则停止并提示。
+`--auto` 安装最新正式版 sing-box，自动生成独立的协议密钥、WARP 凭据和订阅令牌，配置 BBR/fq、Cloudflare 临时隧道和本地订阅。参照现有部署，UDP `42000:42100` 转发到 Hysteria2 主端口，`54000:54100` 转发到 Tuic 主端口。依赖检查不受旧的首次安装标记影响，安装失败会立即停止。
 
-**一键部署会关闭 firewalld/ufw、清空现有 IPv4/IPv6 防火墙过滤规则并将默认策略改为允许。** 请只用于允许这样操作的新 VPS；云服务商的安全组仍需自行开放协议、订阅和 UDP 跳跃端口。检测到已有 `/etc/s-box`、`/root/websbox`、`/usr/bin/sb` 或 sing-box 服务时会停止，避免覆盖已有安装。自动模式当前需要公网 IPv4、支持 BBR 的内核、可访问 GitHub/Cloudflare 的网络以及可用的 WARP 注册服务；失败后可能留下已安装的部分文件或规则，需要检查后再处理。
+自动模式统一处理这些初始设置，无需继续选择菜单：
+
+| 设置 | 自动模式行为 |
+| --- | --- |
+| 五种代理协议 | 自动生成配置，使用 IPv4 监听并检查实际 TCP/UDP 监听端口 |
+| VMess TLS | 关闭，配合 Cloudflare 临时隧道；其余 TLS 协议使用自签证书 |
+| 系统防火墙 | 停用 firewalld/ufw/nftables 服务，清理 nftables 和 IPv4/IPv6 过滤规则，默认策略允许 |
+| SELinux | 处于 enforcing 时切换为 permissive，并保存该启动设置 |
+| BBR/fq、UDP 转发 | 立即应用并配置开机恢复 |
+| 临时隧道 | 注册为 `sbyg-argo` 系统服务；就绪后刷新订阅，重启或失败重启后也会刷新变化的域名 |
+| 订阅 HTTP | 自动安装 BusyBox httpd，以 `sbyg-subscription` 系统服务监听公网接口和随机端口 |
+| 服务管理 | systemd 或 OpenRC 自动启动并监督进程，无需 cron |
+| 最终验证 | 检查三个文件非空、Sing-box JSON 合法，并比较本机 HTTP 返回内容与本地文件，成功后才输出订阅链接 |
+
+**一键部署会清理目标主机防火墙，并将 SELinux enforcing 改为 permissive。** 请只用于允许这样操作的新 VPS；云服务商的安全组仍需自行开放协议、订阅和 UDP 跳跃端口，脚本无法修改云控制台的规则。检测到已有 `/etc/s-box`、`/root/websbox`、`/usr/bin/sb` 或 sing-box 服务时会停止，避免覆盖已有安装。自动模式当前需要公网 IPv4、支持 BBR 的内核、可访问 GitHub/Cloudflare 的网络以及可用的 WARP 注册服务；失败后可能留下已安装的部分文件或规则，需要检查后再处理。
 
 订阅链接包含访问令牌，且本地 IP 订阅使用 HTTP，应仅提供给信任的客户端。Cloudflare 临时隧道的域名可能在重启后改变，不适合作为永久域名。
 
@@ -35,6 +49,7 @@ bash -n sb.sh
 python3 tests/test_sb_export.py sb.sh
 python3 -m unittest discover -s tests -p 'test_busybox.py' -v
 python3 -m unittest discover -s tests -p 'test_auto_deploy.py' -v
+python3 -m unittest discover -s tests -p 'test_auto_services.py' -v
 ```
 
 如需同时验证实际导出文件能被 Mihomo 加载：

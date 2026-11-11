@@ -1,8 +1,10 @@
 #!/bin/bash
 sbyg_auto=0
+sbyg_refresh=0
 if [[ ${1:-} == "--auto" ]]; then
 sbyg_auto=1
 fi
+if [[ ${1:-} == "--refresh-subscriptions" ]]; then sbyg_refresh=1; fi
 export LANG=en_US.UTF-8
 red='\033[0;31m'
 green='\033[0;32m'
@@ -72,7 +74,7 @@ bbr="Openvz/Lxc"
 fi
 hostname=$(hostname)
 
-if [ ! -f sbyg_update ]; then
+if [[ $sbyg_auto != 1 && $sbyg_refresh != 1 && ! -f /root/sbyg_update ]]; then
 green "首次安装Sing-box-yg脚本必要的依赖……"
 if command -v apk >/dev/null 2>&1; then
 apk update
@@ -129,10 +131,10 @@ fi
 fi
 done
 fi
-touch sbyg_update
+touch /root/sbyg_update
 fi
 
-if [[ $vi = openvz ]]; then
+if [[ $sbyg_refresh != 1 && $vi = openvz ]]; then
 TUN=$(cat /dev/net/tun 2>&1)
 if [[ ! $TUN =~ 'in bad state' ]] && [[ ! $TUN =~ '处于错误状态' ]] && [[ ! $TUN =~ 'Die Dateizugriffsnummer ist in schlechter Verfassung' ]]; then 
 red "检测到未开启TUN，现尝试添加TUN支持" && sleep 4
@@ -898,6 +900,10 @@ cp /etc/s-box/sb${num}.json /etc/s-box/sb.json
 }
 
 sbservice(){
+if [[ $sbyg_auto == 1 ]]; then
+auto_install_service sing-box /etc/s-box/sing-box "run -c /etc/s-box/sb.json"
+return $?
+fi
 if command -v apk >/dev/null 2>&1; then
 echo '#!/sbin/openrc-run
 description="sing-box service"
@@ -1006,7 +1012,7 @@ vl_port=$(sed 's://.*::g' /etc/s-box/sb.json | jq -r '.inbounds[0].listen_port')
 vl_name=$(sed 's://.*::g' /etc/s-box/sb.json | jq -r '.inbounds[0].tls.server_name')
 public_key=$(cat /etc/s-box/public.key)
 short_id=$(sed 's://.*::g' /etc/s-box/sb.json | jq -r '.inbounds[0].tls.reality.short_id[0]')
-argo=$(cat /etc/s-box/argo.log 2>/dev/null | grep -a trycloudflare.com | awk 'NR==2{print}' | awk -F// '{print $2}' | awk '{print $1}')
+argo=$(argo_domain)
 ws_path=$(sed 's://.*::g' /etc/s-box/sb.json | jq -r '.inbounds[1].transport.path')
 vm_port=$(sed 's://.*::g' /etc/s-box/sb.json | jq -r '.inbounds[1].listen_port')
 tls=$(sed 's://.*::g' /etc/s-box/sb.json | jq -r '.inbounds[1].tls.enabled')
@@ -2474,11 +2480,33 @@ fi
 }
 
 cfargo(){
+if [[ $sbyg_auto == 1 ]]; then auto_start_tunnel; return $?; fi
 echo
 yellow "1：重置Argo临时隧道域名"
 yellow "2：停止Argo临时隧道"
 yellow "0：返回上层"
 if [[ $sbyg_auto == 1 ]]; then menu=1; else readp "请选择【0-2】：" menu; fi
+if [[ -e /etc/systemd/system/sbyg-argo.service || -e /etc/init.d/sbyg-argo ]]; then
+if [[ $menu == 1 ]]; then
+rm -f /etc/s-box/argo.ready || return 1
+if command -v apk >/dev/null 2>&1; then
+rc-update add sbyg-argo default && rc-service sbyg-argo restart || return 1
+else
+systemctl enable sbyg-argo.service && systemctl restart sbyg-argo.service || return 1
+fi
+auto_wait_tunnel_refresh || return 1
+blue "Argo临时隧道已重置：$(argo_domain)"
+return 0
+elif [[ $menu == 2 ]]; then
+if command -v apk >/dev/null 2>&1; then
+rc-service sbyg-argo stop && rc-update del sbyg-argo default || return 1
+else
+systemctl disable --now sbyg-argo.service || return 1
+fi
+sbshare >/dev/null 2>&1
+return $?
+fi
+fi
 if [ "$menu" = "1" ]; then
 green "请稍等……"
 cloudflaredargo || return 1
@@ -2563,6 +2591,7 @@ return 1
 fi
 inssbjsonser || return 1
 if [[ $sbyg_auto == 1 ]]; then
+sed -i 's/"listen": "::"/"listen": "0.0.0.0"/g' /etc/s-box/sb10.json /etc/s-box/sb11.json /etc/s-box/sb.json || return 1
 /etc/s-box/sing-box check -c /etc/s-box/sb.json || { red "Sing-box 配置校验失败"; return 1; }
 fi
 sbservice || return 1
@@ -3161,6 +3190,7 @@ fi
 }
 
 ipsub(){
+if [[ $sbyg_auto == 1 ]]; then auto_start_subscription; return $?; fi
 subtokenipsub(){
 echo
 if [[ $sbyg_auto == 1 ]]; then
@@ -3221,6 +3251,7 @@ subtokenipsub
 elif [ "$menu" = "3" ];then
 subportipsub
 elif [ "$menu" = "4" ];then
+stop_managed_subscription || return 1
 kill -15 $(pgrep -f 'websbox' 2>/dev/null) >/dev/null 2>&1
 crontab -l 2>/dev/null > /tmp/crontab.tmp
 sed -i '/websbox/d' /tmp/crontab.tmp
@@ -3234,11 +3265,21 @@ changeserv
 fi
 echo
 green "请稍后…………"
+stop_managed_subscription || return 1
 kill -15 $(pgrep -f 'websbox' 2>/dev/null) >/dev/null 2>&1
 mkdir -p /root/websbox/"$(cat /etc/s-box/subtoken.log 2>/dev/null)"
 ln -sf /etc/s-box/clmi.yaml /root/websbox/"$(cat /etc/s-box/subtoken.log 2>/dev/null)"/clmi.yaml
 ln -sf /etc/s-box/sbox.json /root/websbox/"$(cat /etc/s-box/subtoken.log 2>/dev/null)"/sbox.json
 ln -sf /etc/s-box/jhsub.txt /root/websbox/"$(cat /etc/s-box/subtoken.log 2>/dev/null)"/jhsub.txt
+if [[ -e /etc/systemd/system/sbyg-subscription.service || -e /etc/init.d/sbyg-subscription ]]; then
+local subscription_binary
+if command -v apk >/dev/null 2>&1; then subscription_binary=$(command -v busybox-extras); else subscription_binary=$(command -v busybox); fi
+auto_install_service sbyg-subscription "$subscription_binary" "httpd -f -p 0.0.0.0:$(cat /etc/s-box/subport.log) -h /root/websbox" || return 1
+sbshare >/dev/null 2>&1 || return 1
+green "本地IP订阅服务已更新"
+sleep 3 && sb
+return $?
+fi
 if command -v apk >/dev/null 2>&1; then
 busybox-extras httpd -f -p "$(cat /etc/s-box/subport.log 2>/dev/null)" -h /root/websbox > /dev/null 2>&1 &
 else
@@ -4013,23 +4054,23 @@ fi
 
 unins(){
 if command -v apk >/dev/null 2>&1; then
-for svc in sing-box argo; do
+for svc in sbyg-subscription sbyg-argo sing-box argo; do
 rc-service "$svc" stop >/dev/null 2>&1
 rc-update del "$svc" default >/dev/null 2>&1
 done
-rm -rf /etc/init.d/{sing-box,argo}
+rm -rf /etc/init.d/{sing-box,argo,sbyg-subscription,sbyg-argo}
 else
-for svc in sing-box argo; do
+for svc in sbyg-subscription sbyg-argo sbyg-udp-forward sing-box argo; do
 systemctl stop "$svc" >/dev/null 2>&1
 systemctl disable "$svc" >/dev/null 2>&1
 done
-rm -rf /etc/systemd/system/{sing-box.service,argo.service}
+rm -rf /etc/systemd/system/{sing-box.service,argo.service,sbyg-subscription.service,sbyg-argo.service,sbyg-udp-forward.service}
 fi
 ps -ef | grep "[l]ocalhost:$(sed 's://.*::g' /etc/s-box/sb.json 2>/dev/null | jq -r '.inbounds[1].listen_port')" | awk '{print $2}' | xargs kill 2>/dev/null
 ps -ef | grep '[s]bwpph' | awk '{print $2}' | xargs kill 2>/dev/null
 kill -15 $(pgrep -f 'websbox' 2>/dev/null) >/dev/null 2>&1
-rm -rf /etc/s-box sbyg_update /usr/bin/sb /root/geoip.db /root/geosite.db /root/warpapi /root/warpip /root/websbox
-rm -f /etc/local.d/alpineargo.start /etc/local.d/alpinesub.start /etc/local.d/alpinews5.start
+rm -rf /etc/s-box /root/sbyg_update sbyg_update /usr/bin/sb /root/geoip.db /root/geosite.db /root/warpapi /root/warpip /root/websbox
+rm -f /etc/local.d/alpineargo.start /etc/local.d/alpinesub.start /etc/local.d/alpinews5.start /etc/local.d/sbyg-udp-forward.start
 uncronsb
 iptables -t nat -F PREROUTING >/dev/null 2>&1
 netfilter-persistent save >/dev/null 2>&1
@@ -4410,13 +4451,68 @@ blue "ArgoSBX项目地址：https://github.com/yonggekkk/argosbx"
 echo
 }
 
+auto_install_dependencies(){
+local required=(curl wget openssl jq tar shuf ss iptables ip6tables pgrep xxd python3 qrencode git)
+local missing=() tool
+for tool in "${required[@]}"; do
+command -v "$tool" >/dev/null 2>&1 || missing+=("$tool")
+done
+if [[ ${#missing[@]} -gt 0 ]]; then
+green "安装一键部署依赖：${missing[*]}"
+if command -v apk >/dev/null 2>&1; then
+apk update && apk add curl wget openssl jq tar coreutils iproute2 iptables ip6tables procps xxd python3 libqrencode-tools git grep openrc || return 1
+elif command -v apt-get >/dev/null 2>&1; then
+apt-get update && apt-get install -y curl wget openssl jq tar coreutils iproute2 iptables procps xxd python3 qrencode git || return 1
+elif command -v dnf >/dev/null 2>&1; then
+dnf install -y epel-release || return 1
+dnf install -y curl wget openssl jq tar coreutils iproute iptables procps-ng vim-common python3 qrencode git || return 1
+elif command -v yum >/dev/null 2>&1; then
+yum install -y epel-release || return 1
+yum install -y curl wget openssl jq tar coreutils iproute iptables procps-ng vim-common python3 qrencode git || return 1
+else
+red "未找到支持的包管理器"; return 1
+fi
+fi
+for tool in "${required[@]}"; do
+command -v "$tool" >/dev/null 2>&1 || { red "必需命令 $tool 安装失败"; return 1; }
+done
+if command -v apk >/dev/null 2>&1; then
+command -v supervise-daemon >/dev/null 2>&1 || { red "缺少 OpenRC supervise-daemon"; return 1; }
+else
+command -v systemctl >/dev/null 2>&1 || { red "需要 systemd 或 OpenRC 管理服务"; return 1; }
+fi
+ensure_busybox_httpd || return 1
+touch /root/sbyg_update
+}
+
 auto_clear_firewall(){
 green "清理现有防火墙过滤规则……"
-if command -v systemctl >/dev/null 2>&1 && { systemctl is-active --quiet firewalld || systemctl is-enabled --quiet firewalld; }; then
-systemctl disable --now firewalld || { red "无法关闭 firewalld"; return 1; }
+local svc
+if command -v systemctl >/dev/null 2>&1; then
+for svc in firewalld nftables; do
+if systemctl is-active --quiet "$svc" || systemctl is-enabled --quiet "$svc"; then
+systemctl disable --now "$svc" || { red "无法关闭 $svc"; return 1; }
+fi
+done
+elif command -v rc-service >/dev/null 2>&1; then
+for svc in firewalld nftables; do
+if [[ -e /etc/init.d/$svc ]]; then
+rc-service "$svc" stop || return 1
+rc-update del "$svc" default || return 1
+fi
+done
 fi
 if command -v ufw >/dev/null 2>&1; then
 ufw --force disable || { red "无法关闭 ufw"; return 1; }
+fi
+if command -v nft >/dev/null 2>&1 && nft list ruleset >/dev/null 2>&1; then
+nft flush ruleset || return 1
+fi
+if command -v getenforce >/dev/null 2>&1 && [[ $(getenforce) == Enforcing ]]; then
+setenforce 0 || { red "无法将 SELinux 切换为 permissive"; return 1; }
+fi
+if [[ -f /etc/selinux/config ]]; then
+sed -i 's/^SELINUX=enforcing$/SELINUX=permissive/' /etc/selinux/config || return 1
 fi
 local fw chain
 for fw in iptables ip6tables; do
@@ -4440,6 +4536,18 @@ sysctl -w net.ipv4.tcp_congestion_control=bbr >/dev/null || { red "当前内核�
 [[ $(sysctl -n net.ipv4.tcp_congestion_control) == bbr ]] || { red "BBR 未生效"; return 1; }
 mkdir -p /etc/sysctl.d || return 1
 printf '%s\n' 'net.core.default_qdisc=fq' 'net.ipv4.tcp_congestion_control=bbr' > /etc/sysctl.d/99-sing-box-yg.conf || return 1
+}
+
+auto_verify_listeners(){
+local protocol port flag attempt
+while read -r protocol port; do
+case "$protocol" in hysteria2|tuic) flag=-lnu;; *) flag=-lnt;; esac
+for ((attempt=0; attempt<10; attempt++)); do
+ss "$flag" | awk '{print $4}' | grep -qE "(^|:)$port$" && break
+sleep 1
+done
+if [[ $attempt -eq 10 ]]; then red "$protocol 的端口 $port 未监听"; return 1; fi
+done < <(sed 's://.*::g' /etc/s-box/sb.json | jq -r '.inbounds[] | "\(.type) \(.listen_port)"')
 }
 
 auto_forward_udp(){
@@ -4491,27 +4599,160 @@ if systemctl is-enabled --quiet ip6tables; then service ip6tables save || return
 fi
 }
 
-auto_prepare_scheduler(){
-command -v crontab >/dev/null 2>&1 || { red "缺少 crontab，无法设置订阅和隧道开机启动"; return 1; }
+auto_install_service(){
+local name=$1 binary=$2 arguments=$3
+local after_unit= after_openrc=
+if [[ $name != sing-box ]]; then after_unit=' sing-box.service'; after_openrc='    after sing-box'; fi
 if command -v apk >/dev/null 2>&1; then
-rc-update add crond default >/dev/null 2>&1 || return 1
-rc-service crond status >/dev/null 2>&1 || rc-service crond start || return 1
-elif [[ $release == Centos ]]; then
-systemctl enable --now crond || return 1
+mkdir -p /etc/init.d || return 1
+cat > "/etc/init.d/$name" <<EOF
+#!/sbin/openrc-run
+description="$name service"
+supervisor=supervise-daemon
+command="$binary"
+command_args_foreground="$arguments"
+pidfile="/run/$name.pid"
+respawn_delay=5
+respawn_max=0
+umask=0077
+depend() {
+    need net
+$after_openrc
+}
+EOF
+chmod 700 "/etc/init.d/$name" || return 1
+rc-update add "$name" default || return 1
+rc-service "$name" start || return 1
 else
-systemctl enable --now cron || return 1
+mkdir -p /etc/systemd/system || return 1
+cat > "/etc/systemd/system/$name.service" <<EOF
+[Unit]
+Description=$name service
+Wants=network-online.target
+After=network-online.target$after_unit
+[Service]
+Type=simple
+WorkingDirectory=/root
+ExecStart=$binary $arguments
+Restart=on-failure
+RestartSec=5
+TimeoutStartSec=180
+UMask=0077
+[Install]
+WantedBy=multi-user.target
+EOF
+systemctl daemon-reload || return 1
+systemctl enable --now "$name.service" || return 1
 fi
 }
 
+argo_domain(){
+grep -aoE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' /etc/s-box/argo.log 2>/dev/null | tail -1 | sed 's|https://||'
+}
+
+auto_tunnel_ready(){
+local attempt domain status
+for ((attempt=0; attempt<30; attempt++)); do
+domain=$(argo_domain)
+if [[ -n $domain ]]; then
+status=$(curl -sS --connect-timeout 3 --max-time 3 -o /dev/null -w '%{http_code}' "https://$domain/" 2>/dev/null)
+case "$status" in 200|400|404) return 0;; esac
+fi
+sleep 2
+done
+printf '%s\n' '临时隧道未就绪，请检查 /etc/s-box/argo.log' >&2
+return 1
+}
+
+auto_start_tunnel(){
+local vmport
+vmport=$(sed 's://.*::g' /etc/s-box/sb.json | jq -r '.inbounds[] | select(.type == "vmess") | .listen_port')
+[[ $vmport =~ ^[0-9]+$ ]] || { red "无法读取临时隧道的 VMess 端口"; return 1; }
+cloudflaredargo || return 1
+cat > /etc/s-box/run-argo.sh <<EOF
+#!/bin/bash
+rm -f /etc/s-box/argo.ready
+: > /etc/s-box/argo.log
+/etc/s-box/cloudflared tunnel --url http://localhost:$vmport --edge-ip-version auto --no-autoupdate --protocol http2 > /etc/s-box/argo.log 2>&1 &
+tunnel_pid=\$!
+trap 'kill -TERM "\$tunnel_pid" 2>/dev/null || true' EXIT
+trap 'exit 143' TERM INT
+/bin/bash /etc/s-box/argo-ready.sh || exit 1
+wait "\$tunnel_pid"
+EOF
+{
+printf '%s\n' '#!/bin/bash'
+declare -f argo_domain auto_tunnel_ready
+printf '%s\n' 'auto_tunnel_ready || exit 1' '/bin/bash /usr/bin/sb --refresh-subscriptions >/dev/null || exit 1' 'argo_domain > /etc/s-box/argo.ready'
+} > /etc/s-box/argo-ready.sh || return 1
+chmod 700 /etc/s-box/run-argo.sh /etc/s-box/argo-ready.sh || return 1
+rm -f /etc/s-box/argo.ready || return 1
+auto_install_service sbyg-argo /bin/bash /etc/s-box/run-argo.sh || return 1
+auto_wait_tunnel_refresh
+}
+
+auto_wait_tunnel_refresh(){
+local attempt domain
+for ((attempt=0; attempt<180; attempt++)); do
+domain=$(argo_domain)
+if [[ -n $domain && -s /etc/s-box/argo.ready && $(cat /etc/s-box/argo.ready) == "$domain" ]]; then return 0; fi
+sleep 1
+done
+red "临时隧道或订阅刷新未就绪，请检查 sbyg-argo 服务及 /etc/s-box/argo.log"
+return 1
+}
+
+stop_managed_subscription(){
+if [[ -e /etc/systemd/system/sbyg-subscription.service ]]; then
+systemctl disable --now sbyg-subscription.service || return 1
+elif [[ -e /etc/init.d/sbyg-subscription ]]; then
+rc-service sbyg-subscription stop || return 1
+rc-update del sbyg-subscription default || return 1
+fi
+}
+
+auto_start_subscription(){
+local token subport binary attempt file
+ensure_busybox_httpd || return 1
+token=$(openssl rand -hex 24) || return 1
+[[ $token =~ ^[a-f0-9]{48}$ ]] || { red "订阅令牌生成失败"; return 1; }
+subport=
+for ((attempt=0; attempt<100; attempt++)); do
+subport=$(shuf -i 10000-65535 -n 1) || return 1
+[[ $subport -ge 42000 && $subport -le 42100 ]] && continue
+[[ $subport -ge 54000 && $subport -le 54100 ]] && continue
+if ! ss -lnt | awk '{print $4}' | grep -qE "(^|:)$subport$"; then break; fi
+subport=
+done
+[[ $attempt -lt 100 && -n $subport ]] || { red "未找到可用订阅端口"; return 1; }
+printf '%s\n' "$token" > /etc/s-box/subtoken.log || return 1
+printf '%s\n' "$subport" > /etc/s-box/subport.log || return 1
+mkdir -p "/root/websbox/$token" || return 1
+sbshare >/dev/null 2>&1 || return 1
+for file in clmi.yaml sbox.json jhsub.txt; do
+[[ -s /etc/s-box/$file ]] || { red "订阅文件 $file 未生成"; return 1; }
+ln -sf "/etc/s-box/$file" "/root/websbox/$token/$file" || return 1
+done
+if command -v apk >/dev/null 2>&1; then binary=$(command -v busybox-extras); else binary=$(command -v busybox); fi
+auto_install_service sbyg-subscription "$binary" "httpd -f -p 0.0.0.0:$subport -h /root/websbox" || return 1
+for ((attempt=0; attempt<10; attempt++)); do
+curl --noproxy '*' -fsS --max-time 2 -o /dev/null "http://127.0.0.1:$subport/$token/clmi.yaml" 2>/dev/null && return 0
+sleep 1
+done
+red "订阅 HTTP 服务未就绪"
+return 1
+}
+
 auto_show_subscriptions(){
-local subport subtoken subip file
+local subport subtoken subip file content
 subport=$(cat /etc/s-box/subport.log) || return 1
 subtoken=$(cat /etc/s-box/subtoken.log) || return 1
 subip=$(cat /etc/s-box/server_ip.log) || return 1
 [[ -n $subport && -n $subtoken && -n $subip ]] || { red "订阅参数不完整"; return 1; }
 for file in clmi.yaml sbox.json jhsub.txt; do
 [[ -s /etc/s-box/$file ]] || { red "订阅文件 $file 为空或不存在"; return 1; }
-curl -fsS --max-time 10 -o /dev/null "http://127.0.0.1:$subport/$subtoken/$file" || { red "订阅文件 $file 本机访问失败"; return 1; }
+content=$(curl --noproxy '*' -fsS --max-time 10 "http://127.0.0.1:$subport/$subtoken/$file") || { red "订阅文件 $file 本机访问失败"; return 1; }
+[[ -n $content && "$content" == "$(cat "/etc/s-box/$file")" ]] || { red "订阅文件 $file 的 HTTP 内容与本地不一致"; return 1; }
 done
 jq -e . /etc/s-box/sbox.json >/dev/null || { red "Sing-box 订阅 JSON 无效"; return 1; }
 green "一键部署完成，本地 IP 订阅链接："
@@ -4521,16 +4762,23 @@ echo "聚合节点: http://$subip:$subport/$subtoken/jhsub.txt"
 }
 
 one_click_deploy(){
-instsllsingbox || return 1
+auto_install_dependencies || return 1
 auto_clear_firewall || return 1
 auto_configure_bbr || return 1
+instsllsingbox || return 1
+auto_verify_listeners || return 1
 auto_forward_udp || return 1
-auto_prepare_scheduler || return 1
 cfargo || return 1
 ipsub || return 1
 auto_show_subscriptions || return 1
 }
 
+if [[ $sbyg_refresh == 1 ]]; then
+sbactive
+sbshare >/dev/null 2>&1 || exit 1
+jq -e . /etc/s-box/sbox.json >/dev/null && [[ -s /etc/s-box/clmi.yaml && -s /etc/s-box/jhsub.txt ]]
+exit $?
+fi
 if [[ $sbyg_auto == 1 ]]; then
 one_click_deploy
 exit $?

@@ -1,6 +1,7 @@
 """验证一键部署的编排和失败处理；所有服务器操作均由测试桩隔离。"""
 from pathlib import Path
 import os
+import re
 import subprocess
 import tempfile
 import unittest
@@ -13,7 +14,10 @@ def function_source(name):
     start = SOURCE.find(f"{name}(){{")
     if start < 0:
         return ""
-    return SOURCE[start:SOURCE.index("\n}\n", start) + 3]
+    end = re.search(r"(?m)^}\n(?=\n(?:[A-Za-z_]\w*\(\)\{|if\b|clear\b))", SOURCE[start:])
+    if end is None:
+        raise AssertionError(f"无法提取函数 {name}")
+    return SOURCE[start:start + end.end()]
 
 
 class AutoDeployTests(unittest.TestCase):
@@ -23,11 +27,12 @@ class AutoDeployTests(unittest.TestCase):
         harness = """
 red(){ :; }
 green(){ :; }
+auto_install_dependencies(){ echo dependencies; [ "$FAIL" != dependencies ]; }
 instsllsingbox(){ echo install; [ "$FAIL" != install ]; }
+auto_verify_listeners(){ echo listeners; [ "$FAIL" != listeners ]; }
 auto_clear_firewall(){ echo firewall; [ "$FAIL" != firewall ]; }
 auto_configure_bbr(){ echo bbr; [ "$FAIL" != bbr ]; }
 auto_forward_udp(){ echo forwarding; [ "$FAIL" != forwarding ]; }
-auto_prepare_scheduler(){ echo scheduler; [ "$FAIL" != scheduler ]; }
 cfargo(){ echo tunnel; [ "$FAIL" != tunnel ]; }
 ipsub(){ echo subscription; [ "$FAIL" != subscription ]; }
 auto_show_subscriptions(){ echo links; [ "$FAIL" != links ]; }
@@ -38,10 +43,10 @@ auto_show_subscriptions(){ echo links; [ "$FAIL" != links ]; }
     def test_success_runs_all_steps_in_order(self):
         result = self.run_auto()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.splitlines(), ["install", "firewall", "bbr", "forwarding", "scheduler", "tunnel", "subscription", "links"])
+        self.assertEqual(result.stdout.splitlines(), ["dependencies", "firewall", "bbr", "install", "listeners", "forwarding", "tunnel", "subscription", "links"])
 
     def test_failure_stops_before_later_steps(self):
-        for failed in ("install", "firewall", "bbr", "forwarding", "scheduler", "tunnel", "subscription"):
+        for failed in ("dependencies", "install", "listeners", "firewall", "bbr", "forwarding", "tunnel", "subscription"):
             with self.subTest(failed=failed):
                 result = self.run_auto(failed)
                 self.assertNotEqual(result.returncode, 0)
@@ -113,11 +118,11 @@ ip6tables(){ echo "ip6tables $*" >> "$TEST_LOG"; }
             harness = """
 red(){ echo "$*" >&2; }
 green(){ :; }
-curl(){ [[ "$*" != *"$FAIL_FILE"* ]]; }
+curl(){ [[ "$*" != *"$FAIL_FILE"* ]] || return 1; local url=${!#}; cat "$TEST_BOX/${url##*/}"; }
 """ + function + "\nauto_show_subscriptions\n"
             for failed in ("", "sbox.json"):
                 result = subprocess.run(["/bin/bash", "-c", harness], text=True, capture_output=True,
-                                        env={**os.environ, "FAIL_FILE": failed or "never-matches"})
+                                        env={**os.environ, "FAIL_FILE": failed or "never-matches", "TEST_BOX": str(box)})
                 if failed:
                     self.assertNotEqual(result.returncode, 0)
                     self.assertNotIn("Mihomo:", result.stdout)

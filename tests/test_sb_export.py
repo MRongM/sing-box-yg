@@ -49,7 +49,8 @@ class ExportTests(unittest.TestCase):
                     (box / name).write_text(override)
             result = source[source.index("result_vl_vm_hy_tu(){"):source.index("\nresvless(){")]
             client = source[source.index("sb_client(){"):source.index("\ncfargo_ym(){")]
-            functions = (result + client).replace("/etc/s-box", str(box)).replace("/root/ygkkkca", str(ca))
+            parser = source[source.index("argo_domain(){"):source.index("\nauto_tunnel_ready(){")]
+            functions = (parser + result + client).replace("/etc/s-box", str(box)).replace("/root/ygkkkca", str(ca))
             ps_output = {
                 "temporary": "cloudflared tunnel --url http://localhost:2095",
                 "fixed": "cloudflared tunnel --url http://localhost:2095 run",

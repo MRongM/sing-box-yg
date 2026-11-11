@@ -91,11 +91,13 @@ class BusyboxTests(unittest.TestCase):
                     .replace("/root/websbox", str(root / "websbox"))
                     .replace("/tmp/crontab.tmp", str(root / "crontab.tmp")))
             harness = """
-sbyg_auto=1
+sbyg_auto=0
+readp(){ case "$1" in *路径密码*) menu=test-token;; *订阅链接端口*) menu=12345;; *) menu=1;; esac; }
 red(){ echo "$*"; }
 green(){ echo "$*"; }
 yellow(){ :; }
 ensure_busybox_httpd(){ :; }
+stop_managed_subscription(){ :; }
 openssl(){ printf 'test-token\\n'; }
 shuf(){ printf '12345\\n'; }
 ss(){ :; }
