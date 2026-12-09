@@ -1,0 +1,323 @@
+#!/usr/bin/env python3
+"""Optional Linux proxy listener accounting and Clash subscription server."""
+import argparse
+import datetime as dt
+import fcntl
+import hmac
+import http.server
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+from urllib.parse import unquote_to_bytes
+
+
+BEIJING = dt.timezone(dt.timedelta(hours=8))
+MONTH = r"[0-9]{4}(?:0[1-9]|1[0-2])"
+DIRECTIONS = ("upload", "download")
+TABLES = {"sbyg": "proxy_monthly_sbyg", "argosbx": "proxy_monthly_argosbx"}
+SUBSCRIPTIONS = {
+    b"clmi.yaml": "application/yaml",
+    b"sbox.json": "application/json",
+    b"jhsub.txt": "text/plain; charset=utf-8",
+}
+
+
+def calendar(now):
+    local = now.astimezone(BEIJING)
+    start = local.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    next_month = (start + dt.timedelta(days=32)).replace(day=1)
+    return start, next_month
+
+
+def utc_literal(value):
+    return '"' + value.astimezone(dt.timezone.utc).strftime("%Y-%m-%d %H:%M:%S") + '"'
+
+
+def make_rules(table, snapshot, now, tcp, udp):
+    prefix = f"inet {table}"
+    if snapshot is None:
+        lines = [f"add table {prefix}",
+                 f"add chain {prefix} ingress {{ type filter hook input priority 10; policy accept; }}",
+                 f"add chain {prefix} egress {{ type filter hook output priority 10; policy accept; }}"]
+    else:
+        lines = [f"flush chain {prefix} ingress", f"flush chain {prefix} egress"]
+    counters = snapshot[1] if snapshot is not None else {}
+    for start in calendar(now):
+        end = (start + dt.timedelta(days=32)).replace(day=1)
+        month = start.strftime("%Y%m")
+        when = f"meta time >= {utc_literal(start)} meta time < {utc_literal(end)}"
+        for direction, chain, field in (("upload", "ingress", "dport"),
+                                        ("download", "egress", "sport")):
+            counter = f"m{month}_{direction}"
+            if counter not in counters:
+                lines.append(f"add counter {prefix} {counter}")
+            for proto, ports in (("tcp", tcp), ("udp", udp)):
+                if ports:
+                    port_set = "{ " + ", ".join(map(str, sorted(ports))) + " }"
+                    lines.append(f"add rule {prefix} {chain} {proto} {field} {port_set} "
+                                 f"{when} counter name {counter}")
+    return "\n".join(lines) + "\n"
+
+
+def nft(*args, text=None):
+    # nft parses date strings in its process timezone.
+    return subprocess.run(["nft", *args], input=text, text=True, capture_output=True,
+                          env={**os.environ, "TZ": "UTC", "LC_ALL": "C"}, timeout=5)
+
+
+def require(result):
+    if result.returncode:
+        raise RuntimeError(result.stderr.strip() or "nft failed")
+    return result.stdout
+
+
+def snapshot(table):
+    result = nft("-j", "-a", "list", "table", "inet", table)
+    if result.returncode:
+        listing = json.loads(require(nft("-j", "list", "tables")))["nftables"]
+        if not any((row.get("table", {}).get("family"), row.get("table", {}).get("name"))
+                   == ("inet", table) for row in listing):
+            return None
+    rows = json.loads(require(result))["nftables"]
+    handle = next(row["table"]["handle"] for row in rows if "table" in row)
+    counters = {row["counter"]["name"]: row["counter"]["bytes"]
+                for row in rows if "counter" in row}
+    return handle, counters
+
+
+def load(path):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+
+
+def persist(path, state):
+    fd, temp = tempfile.mkstemp(prefix=".usage-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as output:
+            json.dump(state, output, separators=(",", ":"))
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(temp, path)
+        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    finally:
+        # mkstemp allocated this exact path; on success it has already been renamed.
+        try:
+            os.unlink(temp)
+        except FileNotFoundError:
+            pass
+
+
+def merge(state, source, generation, counters):
+    if state is None:
+        state = {"source": source, "months": {}}
+    elif state["source"] != source:
+        raise ValueError("state belongs to a different deployment")
+    same = state.get("generation") == generation
+    previous = state.get("previous", {}) if same else {}
+    observed = {}
+    for name, value in counters.items():
+        match = re.fullmatch(fr"m({MONTH})_(upload|download)", name)
+        if not match:
+            continue
+        month, direction = match.groups()
+        row = state["months"].setdefault(month, dict.fromkeys(DIRECTIONS, 0))
+        old = previous.get(name, 0)
+        row[direction] += value - old if value >= old else value
+        observed[name] = value
+    state.update(generation=generation, previous=observed)
+    return state
+
+
+def track(args):
+    if not (args.tcp or args.udp):
+        raise ValueError("configure at least one TCP or UDP proxy listener")
+    table = TABLES[args.instance]
+    boot_id = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    args.state.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    stop = threading.Event()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, lambda *_: stop.set())
+    with args.state.with_suffix(".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        state = load(args.state)
+        if state is not None and state.get("source") != table:
+            raise ValueError("state belongs to a different deployment")
+        configured = None
+        first = True
+        while True:
+            try:
+                now = dt.datetime.now(BEIJING)
+                month = now.strftime("%Y%m")
+                live = snapshot(table)
+                if live is None or configured != (live[0], month):
+                    require(nft("-f", "-", text=make_rules(table, live, now, args.tcp, args.udp)))
+                    live = snapshot(table)
+                    if live is None:
+                        raise RuntimeError("accounting table disappeared")
+                    configured = (live[0], month)
+                state = merge(state, table, f"{boot_id}:{live[0]}", live[1])
+                # Commit every snapshot, including the final one at graceful shutdown.
+                persist(args.state, state)
+                first = False
+            except (OSError, RuntimeError, subprocess.SubprocessError, ValueError) as exc:
+                if first or stop.is_set():
+                    raise
+                print(f"collection failed, will retry: {exc}", file=sys.stderr, flush=True)
+            if stop.is_set():
+                break
+            stop.wait(30)
+
+
+def userinfo(path, instance, now):
+    state = load(path)
+    if state is None or state.get("source") != TABLES[instance]:
+        return None
+    row = state["months"].get(now.astimezone(BEIJING).strftime("%Y%m"))
+    if row is None or any(type(row.get(key)) is not int or row[key] < 0 for key in DIRECTIONS):
+        return None
+    return "; ".join(f"{key}={row[key]}" for key in DIRECTIONS)
+
+
+def read_regular(path, max_bytes):
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    with os.fdopen(fd, "rb") as file:
+        if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
+            raise ValueError("not a regular file")
+        data = file.read(max_bytes + 1)
+        if len(data) > max_bytes:
+            raise ValueError("file too large")
+        return data
+
+
+def handler(args):
+    class Subscription(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_subscription(True)
+
+        def do_HEAD(self):
+            self.send_subscription(False)
+
+        def send_subscription(self, send_body):
+            fields = self.path.partition("?")[0].split("/")
+            if len(fields) != 3 or fields[0] or not fields[1]:
+                return self.send_error(404)
+            file_name = unquote_to_bytes(fields[2])
+            if file_name not in SUBSCRIPTIONS:
+                return self.send_error(404)
+            try:
+                token = read_regular(args.config_dir / "subtoken.log", 1024).rstrip(b"\r\n")
+                if not token or not hmac.compare_digest(token, unquote_to_bytes(fields[1])):
+                    return self.send_error(404)
+                body = read_regular(args.config_dir / file_name.decode("ascii"), 8 * 1024 * 1024)
+            except (OSError, ValueError):
+                return self.send_error(404)
+            if not body:
+                return self.send_error(503)
+            usage = None
+            if file_name == b"clmi.yaml":
+                try:
+                    usage = userinfo(args.state, args.instance, dt.datetime.now(BEIJING))
+                except (OSError, ValueError, TypeError, KeyError, AttributeError):
+                    pass  # A statistics failure must not break subscription downloads.
+            self.send_response(200)
+            self.send_header("Content-Type", SUBSCRIPTIONS[file_name])
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "private, no-store")
+            if usage is not None:
+                self.send_header("Subscription-Userinfo", usage)
+            self.end_headers()
+            if send_body:
+                self.wfile.write(body)
+
+        def log_message(self, *_):
+            pass  # Never log the subscription token, including malformed requests.
+
+    return Subscription
+
+
+class SubscriptionServer(http.server.ThreadingHTTPServer):
+    request_queue_size = 32
+
+    def __init__(self, address, request_handler):
+        self.address_family = socket.AF_INET6 if ":" in address[0] else socket.AF_INET
+        self.slots = threading.BoundedSemaphore(self.request_queue_size)
+        super().__init__(address, request_handler)
+
+    def get_request(self):
+        connection, address = super().get_request()
+        connection.settimeout(5)
+        return connection, address
+
+    def process_request(self, request, client_address):
+        if not self.slots.acquire(blocking=False):
+            return self.shutdown_request(request)
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self.slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.slots.release()
+
+    def handle_error(self, *_):
+        pass
+
+
+def port(raw):
+    value = int(raw)
+    if not 1 <= value <= 65535:
+        raise ValueError("port must be in 1..65535")
+    return value
+
+
+def ports(raw):
+    return {port(item) for item in raw.split(",")} if raw else set()
+
+
+def serve(args):
+    listen_port = port(read_regular(args.config_dir / "subport.log", 64).strip())
+    with SubscriptionServer((str(args.bind), listen_port), handler(args)) as server:
+        server.serve_forever()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    for name in ("track", "serve"):
+        command = commands.add_parser(name)
+        command.add_argument("--instance", choices=TABLES, required=True)
+        command.add_argument("--state", type=Path, required=True)
+        if name == "track":
+            command.add_argument("--tcp", type=ports, default="", help="comma-separated proxy TCP ports")
+            command.add_argument("--udp", type=ports, default="", help="comma-separated proxy UDP ports")
+        else:
+            command.add_argument("--config-dir", type=Path, required=True)
+            command.add_argument("--bind", type=ipaddress.ip_address, default="0.0.0.0")
+    args = parser.parse_args()
+    try:
+        {"track": track, "serve": serve}[args.command](args)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        parser.exit(1, f"{args.command}: {exc}\n")
+
+
+if __name__ == "__main__":
+    main()

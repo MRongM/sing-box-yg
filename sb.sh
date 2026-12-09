@@ -4216,7 +4216,8 @@ echo -e "🚀【    Anytls     】${yellow}端口:$an_port  证书形式:$an_zs$
 fi
 if [ -s /etc/s-box/subport.log ]; then
 showsubport=$(cat /etc/s-box/subport.log)
-if ps -ef 2>/dev/null | grep "$showsubport" | grep -v grep >/dev/null; then
+if systemctl is-active --quiet proxy-monthly-subscription@sbyg.service 2>/dev/null ||
+   ps -ef 2>/dev/null | grep "$showsubport" | grep -v grep >/dev/null; then
 showsubtoken=$(cat /etc/s-box/subtoken.log 2>/dev/null)
 subip=$(cat /etc/s-box/server_ip.log 2>/dev/null)
 suburl="$subip:$showsubport/$showsubtoken"

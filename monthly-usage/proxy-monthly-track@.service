@@ -1,0 +1,22 @@
+[Unit]
+Description=Monthly proxy ingress accounting (%i)
+After=network.target nftables.service netfilter-persistent.service
+
+[Service]
+EnvironmentFile=/etc/proxy-monthly/%i.conf
+ExecStart=/usr/bin/python3 /usr/local/lib/proxy-monthly/proxy_monthly.py track --instance=%i --state=/var/lib/proxy-monthly-%i/usage.json --tcp=${PROXY_TCP} --udp=${PROXY_UDP}
+Restart=on-failure
+RestartSec=5s
+StateDirectory=proxy-monthly-%i
+StateDirectoryMode=0700
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_NET_ADMIN
+ProtectSystem=strict
+ProtectHome=yes
+PrivateDevices=yes
+PrivateTmp=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
