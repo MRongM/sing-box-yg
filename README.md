@@ -28,14 +28,6 @@ bash <(curl -fsSL https://raw.githubusercontent.com/MRongM/sing-box-yg/main/sb.s
 
 [服务端安装与回滚指南](monthly-usage/README.md)：在 Linux VPS 上分别统计本月上传和下载。原订阅链接、YAML 和客户端都不需要改；不设额度或到期时间。默认部署不会启用这项功能。
 
-## Serv00 / Hostuno
-
-这是单独的部署方式，不支持上述 VPS 月度统计。免费 Serv00 使用代理脚本有封号风险，也不要与其他 Serv00 脚本混装。详见[上游 Serv00 说明](https://ygkkk.blogspot.com/2025/01/serv00.html)。
-
-```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/MRongM/sing-box-yg/main/serv00.sh)
-```
-
 ## 测试
 
 需要 Bash、jq、Python 3 和 PyYAML。
