@@ -1,18 +1,22 @@
 # Clash 订阅：按月统计上下行
 
-这是可选的 VPS 服务端组件。支持 Linux（需要 root、Python 3.8+ 和支持 `meta time` 的 nftables）；下文提供 systemd 用法。无需改 Clash/Mihomo 客户端、订阅 URL、订阅令牌和 YAML 内容。不适用于受限容器、Serv00、SA/SAP 网页订阅或 GitLab 静态链接。
+这是可选的 VPS 服务端组件。需要 Linux、root 和 Python 3.6+；下文提供 systemd 用法。默认探测支持 `meta time` 的 nftables，否则用 iptables/ip6tables 的 `xt_time`。无需改 Clash/Mihomo 客户端、订阅 URL、订阅令牌和 YAML 内容。不适用于受限容器、Serv00、SA/SAP 网页订阅或 GitLab 静态链接。
 
 ## 统计口径
 
 - 只统计选定代理监听端口的 TCP/UDP 包字节。从客户端看，发往代理监听端口是上传，代理监听端口发出是下载。包括握手、头部、重传以及命中端口的探测等，不是应用净载荷，也不是 VPS 商家网卡账单。
 - Argo 隧道请填 Cloudflared 转发到的**本机代理监听端口**，不要填 Cloudflared 的公网端口。Hysteria2、TUIC 端口跳跃使用本机代理主 UDP 端口（本机 DNAT 后的目标端口），不用填整段跳跃端口。Naive/XHTTP 等按实际启用的 TCP/UDP 监听填写。
 - 两个项目在同一台机器时分别配置实例，监听端口不能重叠，且不要填 SSH、管理 API、订阅 HTTP 端口等。统计覆盖该部署的所有设备，不是按单个用户/设备区分。
+- iptables 后端只在 `mangle` 的 INPUT/OUTPUT 放置专用计数跳转，不改变放行策略；因此也可能计入随后被防火墙拦下的包。旧系统必须支持 `-m time`，才可在内核中按北京时间精确分月。
 - 北京时间每月 1 日 00:00 依靠内核规则切换桶，不删除上月记录。启用前的用量无法补算。每 30 秒保存一次，正常重启前也会保存；断电或外部清空防火墙可能丢失尚未保存的部分。采集服务要一直运行；内核规则只提前配置到下个月。不要定期重置或手动改组件的计数器。
 - Clash 订阅只返回 `Subscription-Userinfo: upload=<字节>; download=<字节>`，不返回 `total` 或 `expire`。刷新后显示，界面由客户端决定：ClashMi 可能显示 `/0 B`，两项都为零时不显示流量行。历史数据保存在 VPS 上，不随订阅下发。
 
 ## 1. 安装文件
 
-在已部署代理且已开通**本地 IP 订阅**的 VPS 上，以 root 在本目录执行。先确保 `python3` 和 `nft` 已安装（Debian/Ubuntu：`apt install python3 nftables`）。仅安装工具即可，此组件不需要启用会自行刷新整套规则的 `nftables.service`。
+在已部署代理且已开通**本地 IP 订阅**的 VPS 上，以 root 在本目录执行。不同系统只需准备相应的工具：
+
+- Debian / Ubuntu，以及具备 nftables 的现代 RHEL 系发行版：准备 `python3` 和 `nft`。只需工具，不必额外启用会刷新整套规则的 `nftables.service`。
+- 仍在运行的 CentOS 7：使用现有 Python 3.6、`iptables`、`ip6tables` 及对应 `*-save`，内核需支持 `xt_time`。不要求安装 nftables，也不升级系统 Python。CentOS 7 已停止维护，不建议作为新部署系统。
 
 ```bash
 install -d -m 0755 /usr/local/lib/proxy-monthly
@@ -29,9 +33,13 @@ PROXY_CONFIG_DIR=/etc/s-box
 PROXY_BIND=0.0.0.0
 PROXY_TCP=18443,18444
 PROXY_UDP=18445,18446
+# 可选，默认 auto；旧系统可明确指定 iptables。
+PROXY_BACKEND=auto
+# 仅 iptables 后端可显式限制为 ipv4 或 ipv6；默认都统计。
+PROXY_FAMILY=both
 ```
 
-ArgoSBX 的 `PROXY_CONFIG_DIR` 通常为 `/root/agsbx`，或其安装用户的 `~/agsbx` 的绝对路径。组件从这个目录读取原有的 `subport.log`、`subtoken.log` 和三个订阅文件。原订阅若依赖 IPv6，可设 `PROXY_BIND=::`，并确认系统双栈和防火墙设置。
+ArgoSBX 的 `PROXY_CONFIG_DIR` 通常为 `/root/agsbx`，或其安装用户的 `~/agsbx` 的绝对路径。组件从这个目录读取原有的 `subport.log`、`subtoken.log` 和三个订阅文件。原订阅若依赖 IPv6，可设 `PROXY_BIND=::`，并确认系统双栈和防火墙设置。后端一旦开始统计会与用量状态绑定，更新组件时不会因为安装了另一个工具而自动切换或叠加计数。
 
 ## 2. 先启动统计，再替换订阅 HTTP 服务
 
@@ -39,7 +47,8 @@ ArgoSBX 的 `PROXY_CONFIG_DIR` 通常为 `/root/agsbx`，或其安装用户的 `
 
 ```bash
 instance=sbyg   # ArgoSBX 改成 argosbx
-systemctl enable --now "proxy-monthly-track@$instance.service"
+systemctl enable "proxy-monthly-track@$instance.service"
+systemctl start "proxy-monthly-track@$instance.service"
 systemctl status "proxy-monthly-track@$instance.service" --no-pager
 ```
 
@@ -52,7 +61,8 @@ systemctl status "proxy-monthly-track@$instance.service" --no-pager
 在同一个终端启动新订阅服务：
 
 ```bash
-systemctl enable --now "proxy-monthly-subscription@$instance.service"
+systemctl enable "proxy-monthly-subscription@$instance.service"
+systemctl start "proxy-monthly-subscription@$instance.service"
 systemctl status "proxy-monthly-subscription@$instance.service" --no-pager
 ```
 
@@ -61,5 +71,7 @@ systemctl status "proxy-monthly-subscription@$instance.service" --no-pager
 ## 3. 验证与回滚
 
 - 上传/下载一些数据，等一次落盘（最长约 30 秒），在 Clash 客户端刷新订阅。也可用 `curl -fsSI "$CLASH_SUB_URL"` 检查响应头；不要公开含令牌的地址。往月记录在 `/var/lib/proxy-monthly-实例/usage.json` 的 `months` 下，键是 `YYYYMM`。
-- 若要回滚，先禁用 `proxy-monthly-subscription@…`，再恢复原 BusyBox httpd 的开机启动和进程。要停统计，禁用 `proxy-monthly-track@…` 后仅删除对应的 nftables 表，例如 `nft delete table inet proxy_monthly_sbyg`（ArgoSBX 表名为 `proxy_monthly_argosbx`）；不要执行 `flush ruleset`。已保存的历史不会被删除。
+- 若要回滚，先禁用 `proxy-monthly-subscription@…`，再恢复原 BusyBox httpd 的开机启动和进程。停止统计后，只清理该实例专有规则；已保存的历史不会被删除。不要清空整套防火墙规则。
+  - nftables：禁用 `proxy-monthly-track@…` 后执行 `nft delete table inet proxy_monthly_sbyg`（ArgoSBX 表名为 `proxy_monthly_argosbx`）。
+  - iptables：禁用 `proxy-monthly-track@…` 后执行 `python3 /usr/local/lib/proxy-monthly/proxy_monthly.py detach-iptables --instance=sbyg --state=/var/lib/proxy-monthly-sbyg/usage.json`。ArgoSBX 换成 `argosbx`；若配置指定 IP 家族，还需传同样的 `--family`。
 - 本地测试：`python3 -B -m unittest -v test_proxy_monthly`。

@@ -10,20 +10,29 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
+import shutil
 import signal
 import socket
+import socketserver
 import stat
 import subprocess
 import sys
 import tempfile
 import threading
 from urllib.parse import unquote_to_bytes
+from uuid import uuid4
 
 
 BEIJING = dt.timezone(dt.timedelta(hours=8))
 MONTH = r"[0-9]{4}(?:0[1-9]|1[0-2])"
 DIRECTIONS = ("upload", "download")
 TABLES = {"sbyg": "proxy_monthly_sbyg", "argosbx": "proxy_monthly_argosbx"}
+LEGACY_PREFIX = {"sbyg": "PM_SBYG", "argosbx": "PM_AGSBX"}
+FAMILIES = {"both": (4, 6), "ipv4": (4,), "ipv6": (6,)}
+HOOKS = {"INPUT": ("I", "upload", "--dport"), "OUTPUT": ("O", "download", "--sport")}
+LEGACY_ID = re.compile(r"pm_(m(" + MONTH + r")_(upload|download)_([46])_(tcp|udp)_([0-9]+))_[a-f0-9]{16}")
+COUNTER_NAME = re.compile(r"m(" + MONTH + r")_(upload|download)(?:_[46]_(?:tcp|udp)_[0-9]+_[a-f0-9]{16})?")
 SUBSCRIPTIONS = {
     b"clmi.yaml": "application/yaml",
     b"sbox.json": "application/json",
@@ -68,15 +77,19 @@ def make_rules(table, snapshot, now, tcp, udp):
     return "\n".join(lines) + "\n"
 
 
-def nft(*args, text=None):
-    # nft parses date strings in its process timezone.
-    return subprocess.run(["nft", *args], input=text, text=True, capture_output=True,
+def netfilter(*args, text=None):
+    # nft parses date strings in its process timezone. xt_time interprets UTC by default.
+    return subprocess.run(args, input=text, universal_newlines=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                           env={**os.environ, "TZ": "UTC", "LC_ALL": "C"}, timeout=5)
+
+
+def nft(*args, text=None):
+    return netfilter("nft", *args, text=text)
 
 
 def require(result):
     if result.returncode:
-        raise RuntimeError(result.stderr.strip() or "nft failed")
+        raise RuntimeError(result.stderr.strip() or "netfilter command failed")
     return result.stdout
 
 
@@ -92,6 +105,124 @@ def snapshot(table):
     counters = {row["counter"]["name"]: row["counter"]["bytes"]
                 for row in rows if "counter" in row}
     return handle, counters
+
+
+def legacy_time(value):
+    return value.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+
+
+def legacy_desired(instance, family, now, tcp, udp):
+    result = {}
+    for start in calendar(now):
+        # xt_time's stop is inclusive, unlike the nftables expression.
+        end = (start + dt.timedelta(days=32)).replace(day=1) - dt.timedelta(seconds=1)
+        when = ("-m", "time", "--datestart", legacy_time(start), "--datestop", legacy_time(end))
+        for suffix, direction, port_match in HOOKS.values():
+            chain = LEGACY_PREFIX[instance] + "_" + suffix
+            for transport, listeners in (("tcp", tcp), ("udp", udp)):
+                for number in sorted(listeners):
+                    key = f"m{start:%Y%m}_{direction}_{family}_{transport}_{number}"
+                    result[key] = (chain, "-p", transport, "-m", transport, port_match, str(number), *when)
+    return result
+
+
+def legacy_rules(instance, family, listing):
+    chains = {LEGACY_PREFIX[instance] + "_" + value[0]: hook for hook, value in HOOKS.items()}
+    found, hooks, rules = set(), set(), {}
+    for line in listing.splitlines():
+        if line.startswith(":"):
+            name = line[1:].split()[0]
+            if name in chains:
+                found.add(name)
+            continue
+        item = re.fullmatch(r"\[(\d+):(\d+)\]\s+(-A .+)", line)
+        if item is None:
+            continue
+        append, chain, *tail = shlex.split(item[3])
+        if len(tail) == 2 and tail[0] == "-j" and chains.get(tail[1]) == chain:
+            if chain in hooks:
+                raise ValueError(f"duplicate {chain} accounting hook")
+            hooks.add(chain)
+        if chain not in chains:
+            continue
+        tag = LEGACY_ID.fullmatch(tail[-1]) if tail[-3:-1] == ["comment", "--comment"] else None
+        if tag is None or len(tail) < 4 or tail[-4] != "-m" or tag[4] != str(family):
+            raise ValueError(f"unexpected rule in dedicated chain {chain}")
+        hook = chains[chain]
+        if HOOKS[hook][1] != tag[3] or tag[1] in rules or tail[:6] != ["-p", tag[5], "-m", tag[5], HOOKS[hook][2], tag[6]]:
+            raise ValueError(f"unexpected match in dedicated chain {chain}")
+        rules[tag[1]] = ((chain, *tail), tail[-1][3:], int(item[2]))
+    return found, hooks, rules
+
+
+class Legacy:
+    def __init__(self, instance, families):
+        self.instance = instance
+        self.families = families
+
+    def run(self, family, *args):
+        return require(netfilter("iptables" if family == 4 else "ip6tables", "-w", "-t", "mangle", *args))
+
+    def read(self):
+        return {family: legacy_rules(self.instance, family, require(netfilter(
+            "iptables-save" if family == 4 else "ip6tables-save", "-c", "-t", "mangle"))) for family in self.families}
+
+    @staticmethod
+    def counters(live):
+        return {key: count for _, _, rules in live.values() for _, key, count in rules.values()}
+
+    def sync(self, live, now, tcp, udp):
+        # Install both families' rules before attaching either hook on an initial install.
+        for family, (chains, hooks, rules) in live.items():
+            desired = legacy_desired(self.instance, family, now, tcp, udp)
+            for suffix, _, _ in HOOKS.values():
+                name = LEGACY_PREFIX[self.instance] + "_" + suffix
+                if name not in chains:
+                    self.run(family, "-N", name)
+            for key, match in desired.items():
+                if key not in rules:
+                    self.run(family, "-A", *match, "-m", "comment", "--comment", f"pm_{key}_{uuid4().hex[:16]}")
+            for key, (rule, _, _) in rules.items():
+                if key not in desired:
+                    self.run(family, "-D", *rule)
+        for family, (_, hooks, _) in live.items():
+            for hook, (suffix, _, _) in HOOKS.items():
+                if hook not in hooks:
+                    self.run(family, "-I", hook, "1", "-j", LEGACY_PREFIX[self.instance] + "_" + suffix)
+        return self.read()
+
+    def dirty(self, live, now, tcp, udp):
+        return any(len(chains) != len(HOOKS) or len(hooks) != len(HOOKS) or
+                   rules.keys() != legacy_desired(self.instance, family, now, tcp, udp).keys()
+                   for family, (chains, hooks, rules) in live.items())
+
+    def detach(self):
+        for family, (chains, hooks, rules) in self.read().items():
+            for hook in hooks:
+                self.run(family, "-D", hook, "-j", LEGACY_PREFIX[self.instance] + "_" + HOOKS[hook][0])
+            for rule, _, _ in rules.values():
+                self.run(family, "-D", *rule)
+            for chain in chains:
+                self.run(family, "-X", chain)
+
+
+def backend_for(requested, state, now, tcp, udp):
+    if state is not None:
+        pinned = state.get("backend", "nft")
+        if requested and requested != "auto" and requested != pinned:
+            raise ValueError("statistics backend differs from the saved state; refusing to count twice")
+        if pinned not in ("nft", "iptables"):
+            raise ValueError("unknown saved statistics backend")
+        return pinned
+    if requested and requested != "auto":
+        return requested
+    if shutil.which("nft"):
+        probe = make_rules("proxy_monthly_probe_" + uuid4().hex[:8], None, now, tcp, udp)
+        result = nft("-c", "-f", "-", text=probe)
+        if result.returncode == 0:
+            return "nft"
+        print("nftables compatibility probe failed; trying iptables", file=sys.stderr, flush=True)
+    return "iptables"
 
 
 def load(path):
@@ -131,7 +262,7 @@ def merge(state, source, generation, counters):
     previous = state.get("previous", {}) if same else {}
     observed = {}
     for name, value in counters.items():
-        match = re.fullmatch(fr"m({MONTH})_(upload|download)", name)
+        match = COUNTER_NAME.fullmatch(name)
         if not match:
             continue
         month, direction = match.groups()
@@ -157,22 +288,46 @@ def track(args):
         state = load(args.state)
         if state is not None and state.get("source") != table:
             raise ValueError("state belongs to a different deployment")
+        backend = backend_for(args.backend, state, dt.datetime.now(BEIJING), args.tcp, args.udp)
+        if backend == "nft" and args.family not in ("", "both"):
+            raise ValueError("an explicit IP family requires the iptables backend")
+        families = FAMILIES[args.family or "both"]
+        if backend == "iptables" and state is not None and state.get("families") not in (None, list(families)):
+            raise ValueError("IP families differ from saved state; detach old rules before reconfiguration")
+        legacy = Legacy(args.instance, families) if backend == "iptables" else None
+        print(f"monthly accounting backend: {backend}", flush=True)
+
+        def save(generation, counters):
+            nonlocal state
+            state = merge(state, table, generation, counters)
+            state["backend"] = backend
+            if legacy is not None:
+                state["families"] = list(families)
+            persist(args.state, state)
+
         configured = None
         first = True
         while True:
             try:
                 now = dt.datetime.now(BEIJING)
                 month = now.strftime("%Y%m")
-                live = snapshot(table)
-                if live is None or configured != (live[0], month):
-                    require(nft("-f", "-", text=make_rules(table, live, now, args.tcp, args.udp)))
+                if legacy is None:
                     live = snapshot(table)
-                    if live is None:
-                        raise RuntimeError("accounting table disappeared")
-                    configured = (live[0], month)
-                state = merge(state, table, f"{boot_id}:{live[0]}", live[1])
-                # Commit every snapshot, including the final one at graceful shutdown.
-                persist(args.state, state)
+                    if live is None or configured != (live[0], month):
+                        require(nft("-f", "-", text=make_rules(table, live, now, args.tcp, args.udp)))
+                        live = snapshot(table)
+                        if live is None:
+                            raise RuntimeError("accounting table disappeared")
+                        configured = (live[0], month)
+                    save(f"{boot_id}:{live[0]}", live[1])
+                else:
+                    live = legacy.read()
+                    generation = f"{boot_id}:iptables"
+                    if legacy.dirty(live, now, args.tcp, args.udp):
+                        # Account the previous rules before removing an expired month or old port.
+                        save(generation, legacy.counters(live))
+                        live = legacy.sync(live, now, args.tcp, args.udp)
+                    save(generation, legacy.counters(live))
                 first = False
             except (OSError, RuntimeError, subprocess.SubprocessError, ValueError) as exc:
                 if first or stop.is_set():
@@ -250,8 +405,9 @@ def handler(args):
     return Subscription
 
 
-class SubscriptionServer(http.server.ThreadingHTTPServer):
+class SubscriptionServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     request_queue_size = 32
+    daemon_threads = True
 
     def __init__(self, address, request_handler):
         self.address_family = socket.AF_INET6 if ":" in address[0] else socket.AF_INET
@@ -299,22 +455,43 @@ def serve(args):
         server.serve_forever()
 
 
+def detach_iptables(args):
+    with args.state.with_suffix(".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        current = load(args.state)
+        if current and (current.get("source") != TABLES[args.instance] or current.get("backend", "nft") != "iptables"):
+            raise ValueError("the selected state does not belong to this iptables deployment")
+        families = FAMILIES[args.family or "both"]
+        if current and current.get("families") not in (None, list(families)):
+            raise ValueError("select the same IP families as the iptables deployment")
+        Legacy(args.instance, families).detach()
+        if current:
+            current.pop("families", None)
+            current["previous"] = {}
+            persist(args.state, current)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("track", "serve"):
+    commands = parser.add_subparsers(dest="command")
+    for name in ("track", "serve", "detach-iptables"):
         command = commands.add_parser(name)
         command.add_argument("--instance", choices=TABLES, required=True)
         command.add_argument("--state", type=Path, required=True)
         if name == "track":
             command.add_argument("--tcp", type=ports, default="", help="comma-separated proxy TCP ports")
             command.add_argument("--udp", type=ports, default="", help="comma-separated proxy UDP ports")
-        else:
+            command.add_argument("--backend", choices=("", "auto", "nft", "iptables"), default="auto")
+        if name in ("track", "detach-iptables"):
+            command.add_argument("--family", choices=("", "both", "ipv4", "ipv6"), default="both")
+        if name == "serve":
             command.add_argument("--config-dir", type=Path, required=True)
             command.add_argument("--bind", type=ipaddress.ip_address, default="0.0.0.0")
     args = parser.parse_args()
+    if args.command is None:
+        parser.error("select track, serve or detach-iptables")
     try:
-        {"track": track, "serve": serve}[args.command](args)
+        {"track": track, "serve": serve, "detach-iptables": detach_iptables}[args.command](args)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
         parser.exit(1, f"{args.command}: {exc}\n")
 

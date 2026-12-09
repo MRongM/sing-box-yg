@@ -5,6 +5,7 @@ import tempfile
 import threading
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 import proxy_monthly as usage
 
@@ -47,6 +48,41 @@ class AccountingTest(unittest.TestCase):
             self.assertEqual(usage.userinfo(path, "argosbx", beijing(2027, 1, 1)),
                              "upload=3; download=0")
             self.assertIsNone(usage.userinfo(path, "sbyg", beijing(2027, 1, 1)))
+
+    def test_legacy_utc_boundaries_are_inclusive_without_overlap(self):
+        rules = usage.legacy_desired("sbyg", 6, beijing(2026, 12, 31), {8443}, {443})
+        self.assertEqual(rules["m202612_upload_6_tcp_8443"], (
+            "PM_SBYG_I", "-p", "tcp", "-m", "tcp", "--dport", "8443", "-m", "time",
+            "--datestart", "2026-11-30T16:00:00", "--datestop", "2026-12-31T15:59:59"))
+        self.assertEqual(rules["m202701_download_6_udp_443"][5:11], (
+            "--sport", "443", "-m", "time", "--datestart", "2026-12-31T16:00:00"))
+
+    def test_legacy_parsing_and_rule_recreation(self):
+        marker = "m202612_upload_4_tcp_8443_1234567812345678"
+        parsed = usage.legacy_rules("sbyg", 4, "\n".join((
+            ":PM_SBYG_I - [0:0]", ":PM_SBYG_O - [0:0]",
+            "[3:120] -A INPUT -j PM_SBYG_I", "[3:120] -A OUTPUT -j PM_SBYG_O",
+            "[1:1] -A OUTSIDE -j DROP", '[2:100] -A PM_SBYG_I -p tcp -m tcp --dport 8443'
+            ' -m time --datestart 2026-11-30T16:00:00 --datestop 2026-12-31T15:59:59'
+            ' -m comment --comment "pm_' + marker + '"',
+        )))
+        self.assertEqual(parsed[:2], ({"PM_SBYG_I", "PM_SBYG_O"}, {"INPUT", "OUTPUT"}))
+        self.assertEqual(usage.Legacy.counters({4: parsed}), {marker: 100})
+        table = usage.TABLES["sbyg"]
+        state = usage.merge(None, table, "boot:iptables", {marker: 100})
+        state = usage.merge(state, table, "boot:iptables", {marker: 130})
+        new_marker = marker[:-16] + "78abcd1278abcd12"
+        state = usage.merge(state, table, "boot:iptables", {new_marker: 149})
+        self.assertEqual(state["months"]["202612"]["upload"], 279)
+
+    def test_backend_auto_and_saved_state_compatibility(self):
+        args = (beijing(2026, 12, 31), {8443}, set())
+        with patch.object(usage.shutil, "which", return_value=None):
+            self.assertEqual(usage.backend_for("auto", None, *args), "iptables")
+        self.assertEqual(usage.backend_for("auto", {}, *args), "nft")
+        self.assertEqual(usage.backend_for("auto", {"backend": "iptables"}, *args), "iptables")
+        with self.assertRaises(ValueError):
+            usage.backend_for("iptables", {}, *args)
 
 
 class SubscriptionTest(unittest.TestCase):
