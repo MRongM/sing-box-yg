@@ -82,8 +82,21 @@ systemctl status "proxy-monthly-subscription@$instance.service" --no-pager
 
 ```ini
 PROXY_INTERFACE=ens3
+# 多网卡可逗号分隔并求和，如 PROXY_INTERFACE=eth0,eth1
 # 10 TiB = 10 * 1024^4 字节
 PROXY_TOTAL_BYTES=10995116277760
 ```
 
 此模式每 30 秒采样 `/sys/class/net/<网卡>/statistics`，把增量原子写入原有 `usage.json`。首次采样只建立基线，不补算部署前流量；重启、计数器归零或回绕后继续累加，跨北京时间每月 1 日 00:00 的采样间隔按时间比例拆分。映射为 `download=RX`、`upload=TX`，包含该网卡全部入站和出站流量（SSH、订阅、隧道、系统更新等也包括在内），客户端合计为入+出；这与只按出站计算的商家账单口径可能不同。设置 `PROXY_TOTAL_BYTES` 后，三个订阅文件都会返回 `upload`、`download`、`total` 和下月 1 日 00:00（北京时间）的 `expire`。网卡模式与端口模式的状态不能混用，切换模式前应保留旧状态并使用新的状态目录/实例。
+
+## 可选：累积显示（不清零、无上限）
+
+若只想看从启用统计以来一共用了多少，不按月清零、也没有额度，在实例配置中设置：
+
+```ini
+PROXY_DISPLAY=cumulative
+```
+
+不要同时设置 `PROXY_TOTAL_BYTES`（两者同时出现时订阅服务会拒绝启动）。采集方式不变，状态文件里仍按月分桶保存，显示时把所有已保存月份相加，所以已有月数据会一并计入，跨月、重启、计数器归零后继续累加。三个订阅文件都只返回 `upload` 和 `download`，不返回 `total` 或 `expire`；客户端已用为两者之和。首次采样只建立基线，启用前的历史流量不补算。
+
+没有 systemd 的系统（如 Alpine）可以直接用现有的 OpenRC、`local.d` 或 cron 以同样的 `track`、`serve` 命令行参数启动两个进程，组件本身不依赖 systemd；网卡模式也不需要 nftables/iptables 规则。

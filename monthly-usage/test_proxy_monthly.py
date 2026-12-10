@@ -103,6 +103,19 @@ class AccountingTest(unittest.TestCase):
                              f"upload=470; download=350; total={total}; "
                              f"expire={int(beijing(2027, 1, 1).timestamp())}")
 
+    def test_cumulative_display_sums_all_months_without_quota(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "usage.json"
+            usage.persist(path, {"source": usage.TABLES["sbyg"], "months": {
+                "202611": {"upload": 100, "download": 200},
+                "202612": {"upload": 23, "download": 45},
+                "202701": {"upload": 1, "download": 2},
+            }})
+            self.assertEqual(usage.userinfo(path, "sbyg", beijing(2027, 2, 1), cumulative=True),
+                             "upload=124; download=247")
+            self.assertEqual(usage.userinfo(path, "sbyg", beijing(2026, 12, 10)),
+                             "upload=23; download=45")
+
     def test_interface_delta_splits_at_beijing_month_boundary(self):
         table = usage.TABLES["sbyg"]
         state = usage.merge_interface(None, table, "ens3", "boot", (0, 0),

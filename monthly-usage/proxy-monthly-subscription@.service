@@ -5,8 +5,8 @@ Wants=proxy-monthly-track@%i.service
 
 [Service]
 EnvironmentFile=/etc/proxy-monthly/%i.conf
-Environment=PROXY_TOTAL_BYTES=0
-ExecStart=/usr/bin/python3 /usr/local/lib/proxy-monthly/proxy_monthly.py serve --instance=%i --state=/var/lib/proxy-monthly-%i/usage.json --config-dir=${PROXY_CONFIG_DIR} --bind=${PROXY_BIND} --total-bytes=${PROXY_TOTAL_BYTES}
+Environment=PROXY_TOTAL_BYTES=0 PROXY_DISPLAY=monthly
+ExecStart=/usr/bin/python3 /usr/local/lib/proxy-monthly/proxy_monthly.py serve --instance=%i --state=/var/lib/proxy-monthly-%i/usage.json --config-dir=${PROXY_CONFIG_DIR} --bind=${PROXY_BIND} --total-bytes=${PROXY_TOTAL_BYTES} --display=${PROXY_DISPLAY}
 Restart=on-failure
 RestartSec=5s
 NoNewPrivileges=yes

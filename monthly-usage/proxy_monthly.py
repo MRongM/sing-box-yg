@@ -275,11 +275,15 @@ def merge(state, source, generation, counters):
 
 
 def interface_counters(name):
-    if not re.fullmatch(r"[A-Za-z0-9_.-]+", name):
-        raise ValueError("invalid network interface")
-    base = Path("/sys/class/net") / name / "statistics"
-    return (int((base / "rx_bytes").read_text(encoding="ascii")),
-            int((base / "tx_bytes").read_text(encoding="ascii")))
+    # One interface, or a comma-separated list summed together (e.g. IPv4 + IPv6 NICs).
+    received = sent = 0
+    for item in name.split(","):
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+", item):
+            raise ValueError("invalid network interface")
+        base = Path("/sys/class/net") / item / "statistics"
+        received += int((base / "rx_bytes").read_text(encoding="ascii"))
+        sent += int((base / "tx_bytes").read_text(encoding="ascii"))
+    return received, sent
 
 
 def _add_interface_delta(state, start, end, received, sent):
@@ -414,10 +418,19 @@ def track(args):
             stop.wait(30)
 
 
-def userinfo(path, instance, now, total_bytes=0):
+def userinfo(path, instance, now, total_bytes=0, cumulative=False):
     state = load(path)
     if state is None or state.get("source") != TABLES[instance]:
         return None
+    if cumulative:
+        # Sum every saved month: the display never resets and has no quota or expiry.
+        row = dict.fromkeys(DIRECTIONS, 0)
+        for saved in state["months"].values():
+            if any(type(saved.get(key)) is not int or saved[key] < 0 for key in DIRECTIONS):
+                return None
+            for key in DIRECTIONS:
+                row[key] += saved[key]
+        return "; ".join(f"{key}={row[key]}" for key in DIRECTIONS)
     row = state["months"].get(now.astimezone(BEIJING).strftime("%Y%m"))
     if row is None:
         row = dict.fromkeys(DIRECTIONS, 0) if total_bytes else None
@@ -466,9 +479,11 @@ def handler(args):
                 return self.send_error(503)
             usage = None
             total_bytes = getattr(args, "total_bytes", 0)
-            if file_name == b"clmi.yaml" or total_bytes:
+            cumulative = getattr(args, "display", "monthly") == "cumulative"
+            if file_name == b"clmi.yaml" or total_bytes or cumulative:
                 try:
-                    usage = userinfo(args.state, args.instance, dt.datetime.now(BEIJING), total_bytes)
+                    usage = userinfo(args.state, args.instance, dt.datetime.now(BEIJING),
+                                     total_bytes, cumulative)
                 except (OSError, ValueError, TypeError, KeyError, AttributeError):
                     pass  # A statistics failure must not break subscription downloads.
             self.send_response(200)
@@ -539,6 +554,8 @@ def ports(raw):
 
 
 def serve(args):
+    if getattr(args, "display", "monthly") == "cumulative" and getattr(args, "total_bytes", 0):
+        raise ValueError("cumulative display has no quota; do not combine it with --total-bytes")
     listen_port = port(read_regular(args.config_dir / "subport.log", 64).strip())
     with SubscriptionServer((str(args.bind), listen_port), handler(args)) as server:
         server.serve_forever()
@@ -579,6 +596,8 @@ def main():
             command.add_argument("--bind", type=ipaddress.ip_address, default="0.0.0.0")
             command.add_argument("--total-bytes", type=nonnegative_int, default=0,
                                  help="monthly quota in bytes; also returns next-month expiry")
+            command.add_argument("--display", choices=("monthly", "cumulative"), default="monthly",
+                                 help="cumulative sums all saved months, with no quota or expiry")
     args = parser.parse_args()
     if args.command is None:
         parser.error("select track, serve or detach-iptables")
