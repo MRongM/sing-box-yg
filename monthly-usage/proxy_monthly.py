@@ -274,8 +274,64 @@ def merge(state, source, generation, counters):
     return state
 
 
+def interface_counters(name):
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", name):
+        raise ValueError("invalid network interface")
+    base = Path("/sys/class/net") / name / "statistics"
+    return (int((base / "rx_bytes").read_text(encoding="ascii")),
+            int((base / "tx_bytes").read_text(encoding="ascii")))
+
+
+def _add_interface_delta(state, start, end, received, sent):
+    """Add an RX/TX delta, splitting it proportionally at Beijing month boundaries."""
+    if end <= start:
+        row = state["months"].setdefault(dt.datetime.fromtimestamp(end, BEIJING).strftime("%Y%m"),
+                                         dict.fromkeys(DIRECTIONS, 0))
+        row["download"] += received
+        row["upload"] += sent
+        return
+    cursor, done_rx, done_tx = start, 0, 0
+    while cursor < end:
+        local = dt.datetime.fromtimestamp(cursor, BEIJING)
+        boundary = calendar(local)[1].timestamp()
+        segment_end = min(end, boundary)
+        target_rx = round(received * (segment_end - start) / (end - start))
+        target_tx = round(sent * (segment_end - start) / (end - start))
+        row = state["months"].setdefault(local.strftime("%Y%m"), dict.fromkeys(DIRECTIONS, 0))
+        # Server-interface mapping: RX is download and TX is upload.
+        row["download"] += target_rx - done_rx
+        row["upload"] += target_tx - done_tx
+        cursor, done_rx, done_tx = segment_end, target_rx, target_tx
+
+
+def merge_interface(state, source, interface, boot_id, counters, now):
+    month = now.astimezone(BEIJING).strftime("%Y%m")
+    stamp = now.timestamp()
+    if state is None:
+        # The first sample is only a baseline: traffic before deployment is not invented.
+        return {"source": source, "backend": "interface", "interface": interface,
+                "months": {month: dict.fromkeys(DIRECTIONS, 0)}, "boot_id": boot_id,
+                "previous_interface": list(counters), "last_sample": stamp}
+    if (state.get("source") != source or state.get("backend") != "interface"
+            or state.get("interface") != interface):
+        raise ValueError("state belongs to a different deployment or statistics backend")
+    previous = state.get("previous_interface")
+    if (not isinstance(previous, list) or len(previous) != 2
+            or any(type(value) is not int or value < 0 for value in previous)):
+        raise ValueError("invalid saved interface counters")
+    if state.get("boot_id") != boot_id:
+        deltas = counters  # Counters restarted at boot; their current values are the new delta.
+    else:
+        deltas = tuple(current - old if current >= old else current
+                       for current, old in zip(counters, previous))
+    _add_interface_delta(state, float(state.get("last_sample", stamp)), stamp, *deltas)
+    state["months"].setdefault(month, dict.fromkeys(DIRECTIONS, 0))
+    state.update(boot_id=boot_id, previous_interface=list(counters), last_sample=stamp)
+    return state
+
+
 def track(args):
-    if not (args.tcp or args.udp):
+    if not getattr(args, "interface", "") and not (args.tcp or args.udp):
         raise ValueError("configure at least one TCP or UDP proxy listener")
     table = TABLES[args.instance]
     boot_id = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
@@ -288,6 +344,26 @@ def track(args):
         state = load(args.state)
         if state is not None and state.get("source") != table:
             raise ValueError("state belongs to a different deployment")
+        if getattr(args, "interface", ""):
+            print(f"monthly accounting backend: interface {args.interface}", flush=True)
+            first = True
+            while True:
+                try:
+                    now = dt.datetime.now(BEIJING)
+                    state = merge_interface(state, table, args.interface, boot_id,
+                                            interface_counters(args.interface), now)
+                    persist(args.state, state)
+                    first = False
+                except (OSError, RuntimeError, ValueError) as exc:
+                    if first or stop.is_set():
+                        raise
+                    print(f"collection failed, will retry: {exc}", file=sys.stderr, flush=True)
+                    now = dt.datetime.now(BEIJING)
+                if stop.is_set():
+                    break
+                boundary = calendar(now)[1]
+                stop.wait(max(0.1, min(30.0, (boundary - now).total_seconds())))
+            return
         backend = backend_for(args.backend, state, dt.datetime.now(BEIJING), args.tcp, args.udp)
         if backend == "nft" and args.family not in ("", "both"):
             raise ValueError("an explicit IP family requires the iptables backend")
@@ -338,14 +414,19 @@ def track(args):
             stop.wait(30)
 
 
-def userinfo(path, instance, now):
+def userinfo(path, instance, now, total_bytes=0):
     state = load(path)
     if state is None or state.get("source") != TABLES[instance]:
         return None
     row = state["months"].get(now.astimezone(BEIJING).strftime("%Y%m"))
+    if row is None:
+        row = dict.fromkeys(DIRECTIONS, 0) if total_bytes else None
     if row is None or any(type(row.get(key)) is not int or row[key] < 0 for key in DIRECTIONS):
         return None
-    return "; ".join(f"{key}={row[key]}" for key in DIRECTIONS)
+    fields = [f"{key}={row[key]}" for key in DIRECTIONS]
+    if total_bytes:
+        fields.extend((f"total={total_bytes}", f"expire={int(calendar(now)[1].timestamp())}"))
+    return "; ".join(fields)
 
 
 def read_regular(path, max_bytes):
@@ -384,9 +465,10 @@ def handler(args):
             if not body:
                 return self.send_error(503)
             usage = None
-            if file_name == b"clmi.yaml":
+            total_bytes = getattr(args, "total_bytes", 0)
+            if file_name == b"clmi.yaml" or total_bytes:
                 try:
-                    usage = userinfo(args.state, args.instance, dt.datetime.now(BEIJING))
+                    usage = userinfo(args.state, args.instance, dt.datetime.now(BEIJING), total_bytes)
                 except (OSError, ValueError, TypeError, KeyError, AttributeError):
                     pass  # A statistics failure must not break subscription downloads.
             self.send_response(200)
@@ -445,6 +527,13 @@ def port(raw):
     return value
 
 
+def nonnegative_int(raw):
+    value = int(raw)
+    if value < 0:
+        raise ValueError("value must not be negative")
+    return value
+
+
 def ports(raw):
     return {port(item) for item in raw.split(",")} if raw else set()
 
@@ -482,11 +571,14 @@ def main():
             command.add_argument("--tcp", type=ports, default="", help="comma-separated proxy TCP ports")
             command.add_argument("--udp", type=ports, default="", help="comma-separated proxy UDP ports")
             command.add_argument("--backend", choices=("", "auto", "nft", "iptables"), default="auto")
+            command.add_argument("--interface", default="", help="count this network interface instead of proxy ports")
         if name in ("track", "detach-iptables"):
             command.add_argument("--family", choices=("", "both", "ipv4", "ipv6"), default="both")
         if name == "serve":
             command.add_argument("--config-dir", type=Path, required=True)
             command.add_argument("--bind", type=ipaddress.ip_address, default="0.0.0.0")
+            command.add_argument("--total-bytes", type=nonnegative_int, default=0,
+                                 help="monthly quota in bytes; also returns next-month expiry")
     args = parser.parse_args()
     if args.command is None:
         parser.error("select track, serve or detach-iptables")

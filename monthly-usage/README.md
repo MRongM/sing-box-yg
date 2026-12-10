@@ -75,3 +75,15 @@ systemctl status "proxy-monthly-subscription@$instance.service" --no-pager
   - nftables：禁用 `proxy-monthly-track@…` 后执行 `nft delete table inet proxy_monthly_sbyg`（ArgoSBX 表名为 `proxy_monthly_argosbx`）。
   - iptables：禁用 `proxy-monthly-track@…` 后执行 `python3 /usr/local/lib/proxy-monthly/proxy_monthly.py detach-iptables --instance=sbyg --state=/var/lib/proxy-monthly-sbyg/usage.json`。ArgoSBX 换成 `argosbx`；若配置指定 IP 家族，还需传同样的 `--family`。
 - 本地测试：`python3 -B -m unittest -v test_proxy_monthly`。
+
+## 可选：整机网卡流量与月额度
+
+若要显示 VPS 网卡的整机流量，而不是代理监听端口流量，在实例配置中设置网卡和月额度，并可省略 `PROXY_TCP`、`PROXY_UDP`：
+
+```ini
+PROXY_INTERFACE=ens3
+# 10 TiB = 10 * 1024^4 字节
+PROXY_TOTAL_BYTES=10995116277760
+```
+
+此模式每 30 秒采样 `/sys/class/net/<网卡>/statistics`，把增量原子写入原有 `usage.json`。首次采样只建立基线，不补算部署前流量；重启、计数器归零或回绕后继续累加，跨北京时间每月 1 日 00:00 的采样间隔按时间比例拆分。映射为 `download=RX`、`upload=TX`，包含该网卡全部入站和出站流量（SSH、订阅、隧道、系统更新等也包括在内），客户端合计为入+出；这与只按出站计算的商家账单口径可能不同。设置 `PROXY_TOTAL_BYTES` 后，三个订阅文件都会返回 `upload`、`download`、`total` 和下月 1 日 00:00（北京时间）的 `expire`。网卡模式与端口模式的状态不能混用，切换模式前应保留旧状态并使用新的状态目录/实例。

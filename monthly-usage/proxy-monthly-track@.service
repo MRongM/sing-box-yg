@@ -4,9 +4,9 @@ After=network.target nftables.service netfilter-persistent.service iptables.serv
 
 [Service]
 EnvironmentFile=/etc/proxy-monthly/%i.conf
-Environment=PROXY_BACKEND=auto PROXY_FAMILY=both
+Environment=PROXY_BACKEND=auto PROXY_FAMILY=both PROXY_TCP= PROXY_UDP= PROXY_INTERFACE=
 ExecStartPre=/usr/bin/install -d -m 0700 /var/lib/proxy-monthly-%i
-ExecStart=/usr/bin/python3 /usr/local/lib/proxy-monthly/proxy_monthly.py track --instance=%i --state=/var/lib/proxy-monthly-%i/usage.json --tcp=${PROXY_TCP} --udp=${PROXY_UDP} --backend=${PROXY_BACKEND} --family=${PROXY_FAMILY}
+ExecStart=/usr/bin/python3 /usr/local/lib/proxy-monthly/proxy_monthly.py track --instance=%i --state=/var/lib/proxy-monthly-%i/usage.json --tcp=${PROXY_TCP} --udp=${PROXY_UDP} --backend=${PROXY_BACKEND} --family=${PROXY_FAMILY} --interface=${PROXY_INTERFACE}
 Restart=on-failure
 RestartSec=5s
 NoNewPrivileges=yes
