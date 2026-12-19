@@ -430,7 +430,12 @@ def userinfo(path, instance, now, total_bytes=0, cumulative=False):
                 return None
             for key in DIRECTIONS:
                 row[key] += saved[key]
-        return "; ".join(f"{key}={row[key]}" for key in DIRECTIONS)
+        fields = [f"{key}={row[key]}" for key in DIRECTIONS]
+        if total_bytes:
+            # Display-only cap so clients that hide usage without a total
+            # (e.g. FlClash) still show it; counting never resets.
+            fields.append(f"total={total_bytes}")
+        return "; ".join(fields)
     row = state["months"].get(now.astimezone(BEIJING).strftime("%Y%m"))
     if row is None:
         row = dict.fromkeys(DIRECTIONS, 0) if total_bytes else None
@@ -554,8 +559,6 @@ def ports(raw):
 
 
 def serve(args):
-    if getattr(args, "display", "monthly") == "cumulative" and getattr(args, "total_bytes", 0):
-        raise ValueError("cumulative display has no quota; do not combine it with --total-bytes")
     listen_port = port(read_regular(args.config_dir / "subport.log", 64).strip())
     with SubscriptionServer((str(args.bind), listen_port), handler(args)) as server:
         server.serve_forever()
